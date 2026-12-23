@@ -387,14 +387,16 @@ class SageMakerOrchestrator:
             image_uri=self.training_image(record.experiment_id),
         )
 
-    def start_scoring(self, record: ExperimentRecord, scoring_id: str) -> ExecutionHandle:
+    def start_scoring(
+        self, record: ExperimentRecord, scoring_id: str, *, image_uri: str | None = None
+    ) -> ExecutionHandle:
         """Apply a trained model to a new file (a side workflow; no endpoint)."""
         return self._start_side_job(
             record,
             WorkflowKind.SCORING,
             "scoring",
             ["--scoring-id", scoring_id],
-            image_uri=self.training_image(record.experiment_id),
+            image_uri=image_uri or self.training_image(record.experiment_id),
         )
 
     def start_validation(self, record: ExperimentRecord, validation_id: str) -> ExecutionHandle:

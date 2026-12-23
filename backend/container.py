@@ -23,6 +23,7 @@ from backend.services import (
     FreeFormService,
     LeakageService,
     ModelVersionService,
+    PipelineService,
     ReasoningService,
     ReportingService,
     ValidationService,
@@ -46,6 +47,7 @@ class AppContainer:
     model_versions: ModelVersionService
     validation: ValidationService
     free_form: FreeFormService
+    pipelines: PipelineService
     orchestrator: SageMakerOrchestrator
     monitor: StatusMonitor
     poller: ExecutionPoller
@@ -163,6 +165,9 @@ def build_container(
         experiments=experiments,
         client=reasoning_client,
     )
+    pipelines = PipelineService(
+        settings=settings, repository=repository, store=store, analysis=analysis
+    )
     container = AppContainer(
         settings=settings,
         store=store,
@@ -176,6 +181,7 @@ def build_container(
         model_versions=model_versions,
         validation=validation,
         free_form=free_form,
+        pipelines=pipelines,
         orchestrator=orchestrator,
         monitor=monitor,
         poller=poller,

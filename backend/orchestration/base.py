@@ -47,8 +47,14 @@ class ExperimentOrchestrator(Protocol):
         """Retrain one model without each feature on identical folds. Does not change status."""
         ...
 
-    def start_scoring(self, record: ExperimentRecord, scoring_id: str) -> ExecutionHandle:
-        """Apply a trained model to a new file (batch scoring). Does not change status."""
+    def start_scoring(
+        self, record: ExperimentRecord, scoring_id: str, *, image_uri: str | None = None
+    ) -> ExecutionHandle:
+        """Apply a trained model to a new file (batch scoring). Does not change status.
+
+        ``image_uri`` pins the image (a saved pipeline scores on the image it was trained on);
+        ``None`` uses the experiment's latest training image.
+        """
         ...
 
     def start_free_form(self, record: ExperimentRecord, run_id: str) -> ExecutionHandle:

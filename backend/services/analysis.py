@@ -27,6 +27,7 @@ from ml_engine.contracts.execution import ExecutionRecord, JobKind
 from ml_engine.contracts.explain import AblationReport, PermutationImportance
 from ml_engine.contracts.leakage_investigation import LeakageInvestigationReport, UserDecision
 from ml_engine.contracts.model import ModelFailure, ModelMetadata
+from ml_engine.contracts.pipeline import PipelineVersion
 from ml_engine.contracts.proposals import DerivedProfileReport, FeatureProposalReport
 from ml_engine.contracts.scoring import ScoringReport, ScoringRequest
 from ml_engine.contracts.tracking import FailureDiagnosis
@@ -264,11 +265,19 @@ class AnalysisService:
         passthrough_columns: list[str] | None = None,
         file_format: str | None = None,
         user: str | None = None,
+        pipeline: PipelineVersion | None = None,
     ) -> dict[str, Any]:
-        record, layout, comparison = self._trained(experiment_id)
-        model = model_name or comparison.best_model
-        if not model or not self._store.exists(layout.model_artifact(model)):
-            raise ValidationError(f"Model '{model}' has no trained artifact in this run.")
+        if pipeline is not None:
+            # A saved pipeline carries its own frozen model, so the experiment may be retraining.
+            # The run is still recorded under the experiment that produced the pipeline.
+            record = self._repository.get(pipeline.experiment_id)
+            layout = ExperimentLayout(base=record.artifact_prefix)
+            model = pipeline.model_name
+        else:
+            record, layout, comparison = self._trained(experiment_id)
+            model = model_name or comparison.best_model
+            if not model or not self._store.exists(layout.model_artifact(model)):
+                raise ValidationError(f"Model '{model}' has no trained artifact in this run.")
         dataset = self._experiments.validate_dataset(dataset_uri, file_format)
         scoring_id = f"score-{uuid.uuid4().hex[:12]}"
         dataset = self._experiments.pin_dataset(dataset, layout.scoring_input_dir(scoring_id))
@@ -287,12 +296,19 @@ class AnalysisService:
             passthrough_columns=passthrough_columns,
             requested_at=datetime.now(UTC),
             requested_by=user,
+            model_base=pipeline.snapshot_uri if pipeline else None,
+            pipeline=f"{pipeline.name}@v{pipeline.version}" if pipeline else None,
         )
         write_model(self._store, layout.scoring_request(scoring_id), request)
         start = getattr(self._orchestrator, "start_scoring", None)
         if not callable(start):
             raise ConflictError("This deployment's orchestrator cannot run batch scoring.")
-        handle = start(record, scoring_id)
+        if pipeline is not None:
+            # Score on the image the model was trained on, not whatever the experiment trained on
+            # last. ``None`` (not recorded) falls back to the experiment's own training image.
+            handle = start(record, scoring_id, image_uri=pipeline.training_image_uri)
+        else:
+            handle = start(record, scoring_id)
         request.execution_id = handle.execution_id
         write_model(self._store, layout.scoring_request(scoring_id), request)
         return self.scoring(experiment_id, scoring_id)
@@ -326,6 +342,8 @@ class AnalysisService:
             "status": "running",
             "other_scoring_ids": [r.scoring_id for r in requests if r is not request],
         }
+        if request.pipeline:  # only a pipeline run adds a key, so the frozen surface is unchanged
+            result["pipeline"] = request.pipeline
         report = read_model_if_exists(
             self._store, layout.scoring_report(request.scoring_id), ScoringReport
         )

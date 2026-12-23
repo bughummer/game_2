@@ -29,6 +29,12 @@ class ScoringRequest(StrictModel):
     requested_at: datetime
     requested_by: str | None = None
     execution_id: str | None = None
+    #: Saved pipelines: base URI of the pipeline snapshot to load the model, preprocessing,
+    #: configuration and environment from. ``None`` loads them from the experiment itself, which
+    #: is today's behaviour. Outputs are written under the experiment either way.
+    model_base: str | None = None
+    #: Name and version of the saved pipeline this run used, for traceability.
+    pipeline: str | None = None
 
 
 class ScoringReport(StrictModel):
@@ -46,4 +52,5 @@ class ScoringReport(StrictModel):
     prediction_summary: dict[str, float] = Field(default_factory=dict)
     image_uri: str | None = None
     training_image_uri: str | None = None
+    pipeline: str | None = None
     warnings: list[AnalysisWarning] = Field(default_factory=list)

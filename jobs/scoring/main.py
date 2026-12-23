@@ -46,9 +46,12 @@ def run_scoring(
     store: ObjectStore, layout: ExperimentLayout, *, experiment_id: str, scoring_id: str
 ) -> ScoringReport:
     request = read_model(store, layout.scoring_request(scoring_id), ScoringRequest)
-    config = read_model(store, layout.experiment_config, ExperimentConfig)
-    preparation = read_model_if_exists(store, layout.preparation, PreparationReport)
-    if preparation is None or not store.exists(layout.model_artifact(request.model_name)):
+    # A saved pipeline carries its own frozen copy of everything the model needs, so a retrain of
+    # the experiment cannot change it. Outputs are written under the experiment either way.
+    source = ExperimentLayout(base=request.model_base) if request.model_base else layout
+    config = read_model(store, source.experiment_config, ExperimentConfig)
+    preparation = read_model_if_exists(store, source.preparation, PreparationReport)
+    if preparation is None or not store.exists(source.model_artifact(request.model_name)):
         raise JobError("NOT_TRAINED", f"Model '{request.model_name}' has no trained artifact.")
     warnings: list[AnalysisWarning] = []
 
@@ -75,8 +78,8 @@ def run_scoring(
         )
 
     plugin = get_plugin(request.model_name)
-    pipeline = load_joblib(store, layout.preprocessor(plugin.preprocessing_strategy))
-    estimator = load_joblib(store, layout.model_artifact(request.model_name))
+    pipeline = load_joblib(store, source.preprocessor(plugin.preprocessing_strategy))
+    estimator = load_joblib(store, source.model_artifact(request.model_name))
     features = frame[list(preparation.usable_features)]
     x = pipeline.transform(features)
     predictions = np.asarray(plugin.predict(estimator, x))
@@ -98,7 +101,7 @@ def run_scoring(
         store.upload(local, layout.scoring_predictions(scoring_id))
 
     runtime = capture(experiment_id, "scoring")
-    trained_in = read_model_if_exists(store, layout.environment, RuntimeEnvironment)
+    trained_in = read_model_if_exists(store, source.environment, RuntimeEnvironment)
     if trained_in is not None and trained_in.differences(runtime):
         warnings.append(
             AnalysisWarning(
@@ -127,6 +130,7 @@ def run_scoring(
         prediction_summary=_summarize(predictions, config.problem_type.is_classification),
         image_uri=runtime.image_uri,
         training_image_uri=trained_in.image_uri if trained_in else None,
+        pipeline=request.pipeline,
         warnings=warnings,
     )
     write_model(store, layout.scoring_report(scoring_id), report)

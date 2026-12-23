@@ -6,6 +6,7 @@ from backend.services.experiments import ExperimentService
 from backend.services.free_form import FreeFormService
 from backend.services.leakage import LeakageService
 from backend.services.model_versions import ModelVersionService
+from backend.services.pipelines import PipelineService
 from backend.services.proposals import FeatureProposalService
 from backend.services.reasoning import ReasoningService
 from backend.services.reporting import ReportingService
@@ -19,6 +20,7 @@ __all__ = [
     "FreeFormService",
     "LeakageService",
     "ModelVersionService",
+    "PipelineService",
     "ReasoningService",
     "ReportingService",
     "ValidationService",

@@ -557,3 +557,41 @@ class AgentLayout:
     def audit_prefix(self) -> str:
         """Written by ``AuditLog`` when this session's base is its artifact prefix."""
         return join_uri(self.base, "audit") + "/"
+
+
+# --- Saved pipelines (pipeline-triggers design D1) -------------------------------------------
+#: Root-level, per owner: ``<root>/ml-factory/pipelines/<owner_key>/<name>/v<version>/``.
+PIPELINE_NAMESPACE = "ml-factory/pipelines"
+PIPELINE_RECORD_FILE = "pipeline.json"
+#: The frozen, experiment-shaped copy of what scoring reads. A retrain cannot change it.
+PIPELINE_SNAPSHOT_DIR = "snapshot"
+
+
+@dataclass(frozen=True, slots=True)
+class PipelineLayout:
+    """Resolves every location of one saved pipeline version."""
+
+    base: str
+
+    @classmethod
+    def for_version(cls, root: str, owner: str, name: str, version: int) -> "PipelineLayout":
+        return cls(base=join_uri(root, PIPELINE_NAMESPACE, owner_key(owner), name, f"v{version}"))
+
+    @staticmethod
+    def owner_prefix(root: str, owner: str) -> str:
+        """Where one owner's pipelines live. Listed to enumerate their names."""
+        return join_uri(root, PIPELINE_NAMESPACE, owner_key(owner)) + "/"
+
+    @staticmethod
+    def name_prefix(root: str, owner: str, name: str) -> str:
+        """Where the versions of one pipeline live. Listed to find the next version."""
+        return join_uri(root, PIPELINE_NAMESPACE, owner_key(owner), name) + "/"
+
+    @property
+    def record(self) -> str:
+        return join_uri(self.base, PIPELINE_RECORD_FILE)
+
+    @property
+    def snapshot(self) -> ExperimentLayout:
+        """The snapshot, laid out like an experiment so the scoring job reads it unchanged."""
+        return ExperimentLayout(base=join_uri(self.base, PIPELINE_SNAPSHOT_DIR))

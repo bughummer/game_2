@@ -36,6 +36,8 @@ class InlineOrchestrator:
         self._store = store
         self.failures: list[str] = []
         self.stopped: list[str] = []
+        #: The ``image_uri`` each ``start_scoring`` call was given (``None`` = experiment default).
+        self.scoring_images: list[str | None] = []
 
     def start_eda(self, record: ExperimentRecord) -> ExecutionHandle:
         layout = ExperimentLayout(base=record.artifact_prefix)
@@ -144,7 +146,10 @@ class InlineOrchestrator:
             self._side_failure(layout.ablation_failure, record.experiment_id, error)
         return ExecutionHandle(execution_id=f"inline-ablation-{record.experiment_id}")
 
-    def start_scoring(self, record: ExperimentRecord, scoring_id: str) -> ExecutionHandle:
+    def start_scoring(
+        self, record: ExperimentRecord, scoring_id: str, *, image_uri: str | None = None
+    ) -> ExecutionHandle:
+        self.scoring_images.append(image_uri)
         layout = ExperimentLayout(base=record.artifact_prefix)
         try:
             run_scoring(
