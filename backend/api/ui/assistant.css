@@ -189,3 +189,12 @@ button.as-danger { color: var(--danger); border-color: var(--danger); }
   color: var(--warn);
   background: var(--panel);
 }
+
+/* --- transcript lines: one plain sentence each, raw data folded under Details ------------- */
+.as-line { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; }
+.as-mark { font-family: var(--mono); color: var(--ink-soft); min-width: 1em; }
+.as-entry.tool .as-mark { color: var(--ok); }
+.as-entry.error .as-mark { color: var(--danger); }
+.as-entry.attention .as-line { color: var(--warn); font-weight: 600; }
+.as-details { margin-top: 4px; }
+.as-details > summary { cursor: pointer; font-size: 12px; }

@@ -231,3 +231,20 @@ def test_service_errors_are_structured(kind, detail):
         assert result.error.message == "The tool t failed."
     else:
         assert (result.error.code, result.error.message) == (errors[kind].code, detail)
+
+
+def test_a_missing_stage_image_reaches_the_model_as_a_named_setup_error():
+    from backend.aws.images import ImageResolutionError
+
+    def no_image(ctx, args):
+        raise ImageResolutionError(
+            "SAGEMAKER_SDK_MISSING", "The stage image cannot be resolved.", "us-east-1"
+        )
+
+    ex, spec, *_ = build(no_image)
+    result = ex.execute(make_session(), spec, {"experiment_id": "e1"})
+
+    assert result.error.code == "SAGEMAKER_SDK_MISSING"  # not the generic TOOL_FAILED
+    assert "retrying will not help" in result.error.message
+    assert result.error.details == {"region": "us-east-1"}
+    assert result.error_kind == "guard"  # Autopilot does not retry it

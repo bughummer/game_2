@@ -744,10 +744,113 @@
   }
 
   // --- transcript ------------------------------------------------------------------------
+  // Each entry reads as one plain sentence. The raw data stays one click away under "Details",
+  // so nothing is hidden, only folded. Every value still goes in as text, never as markup.
+  const TOOL_TEXT = {
+    submit_plan: "Make a plan",
+    ask_user: "Ask you a question",
+    list_datasets: "List the uploaded datasets",
+    list_experiments: "List your experiments",
+    request_local_upload: "Upload your file",
+    get_experiment: "Read the experiment",
+    create_experiment: "Create the experiment and run EDA",
+    get_eda_summary: "Read the EDA results",
+    get_leakage_findings: "Read the leakage findings",
+    set_business_context: "Save the business context",
+    get_business_context: "Read the business context",
+    investigate_leakage: "Check the features for leakage",
+    get_leakage_investigation: "Read the leakage check",
+    get_feature_review: "Read the feature review",
+    propose_features: "Suggest new features",
+    get_feature_proposals: "Read the suggested features",
+    define_derived_features: "Define new features",
+    approve_features: "Approve features and profile them",
+    decide_features: "Choose the features to train on",
+    preflight_check: "Check the experiment before training",
+    start_training: "Train models",
+    rerun_training: "Train again with the same settings",
+    get_training_status: "Check training progress",
+    get_execution_status: "Check a job",
+    get_comparison: "Read the model comparison",
+    get_threshold_analysis: "Read the threshold analysis",
+    list_model_versions: "List the model versions",
+    start_validation: "Validate models on another dataset",
+    get_validation: "Read the validation",
+    start_holdout_evaluation: "Score models on a held-out dataset",
+    get_holdout_evaluation: "Read the held-out results",
+    start_ablation: "Retrain without each chosen feature",
+    get_ablation: "Read the ablation results",
+    draft_free_form_script: "Write a custom script",
+    start_free_form_run: "Run the custom script",
+    get_free_form_run: "Read the custom script run",
+    list_free_form_runs: "List the custom script runs",
+    compare_free_form: "Compare the custom script runs",
+    interpret_results: "Explain the results",
+    generate_report: "Make the report",
+    get_report: "Read the report",
+    save_pipeline: "Save the model as a pipeline",
+    list_pipelines: "List the saved pipelines",
+    get_pipeline: "Read a saved pipeline",
+    score_dataset: "Score a dataset with a pipeline",
+    get_scoring: "Read the scoring results",
+  };
+  const toolText = (name) => TOOL_TEXT[name] || String(name || "a step").replace(/_/g, " ");
+
+  // Keyed by the reasons backend/agent/policy.py gives.
+  const WHY_APPROVAL = {
+    costly: "it starts a paid SageMaker job",
+    script_run: "it runs a custom script",
+    first_upload: "it sends your file to S3",
+    protected_action: "it is a protected action",
+    config_change: "it changes the experiment's settings",
+    no_grant: "Autopilot has no spending limit set",
+    estimate_unavailable: "its cost cannot be estimated",
+    spend_cap: "it would go over the Autopilot spending limit",
+    guard_refused_before: "a safety check refused a step earlier",
+    default_require_approval: "it needs your OK",
+  };
+
+  // A few values worth showing in one line, from a tool's result. Ids and storage paths are left
+  // to Details. Numbers are shown as the platform computed them.
+  const HIGHLIGHT_KEYS = [
+    ["status", "status"],
+    ["best_model", "best model"],
+    ["primary_metric", "metric"],
+    ["best_score", "best score"],
+    ["row_count", "rows"],
+    ["count", "found"],
+    ["version", "version"],
+    ["target_column", "target"],
+    ["problem_type", "problem"],
+    ["evaluation_mode", "evaluation"],
+  ];
+  function highlights(view) {
+    if (!isObj(view)) return "";
+    const parts = [];
+    for (const [key, name] of HIGHLIGHT_KEYS) {
+      const v = view[key];
+      if (isScalar(v) && v !== null && v !== "") parts.push(`${name}: ${typeof v === "number" ? +v.toFixed(4) : v}`);
+    }
+    if (Array.isArray(view.requested_models) && view.requested_models.length) parts.push(`models: ${view.requested_models.join(", ")}`);
+    return parts.slice(0, 5).join(" · ");
+  }
+
+  function errorMessage(view) {
+    const err = isObj(view) && isObj(view.error) ? view.error : null;
+    return err && typeof err.message === "string" ? err.message : "";
+  }
+
+  const details = (value) =>
+    value && (typeof value !== "object" || Object.keys(value).length)
+      ? el("details", { class: "as-details" }, el("summary", { class: "hint" }, "Details"), pre(value))
+      : null;
+
   function entryNode(e) {
     const data = e.data || {};
     const seq = el("span", { class: "as-seq" }, String(e.seq));
     const row = (cls, ...kids) => el("div", { class: `as-entry ${cls}` }, seq, el("div", { class: "as-body" }, ...kids));
+    const line = (mark, text, hint) =>
+      el("div", { class: "as-line" }, el("span", { class: "as-mark", "aria-hidden": "true" }, mark), el("span", {}, text), hint ? el("span", { class: "hint" }, ` ${hint}`) : null);
     switch (e.kind) {
       case "user_message":
         return row("user", el("div", { class: "as-who" }, "You"), el("div", { class: "as-text" }, e.text || ""));
@@ -756,30 +859,46 @@
       case "plan":
         return row("event", el("div", { class: "as-who" }, "Plan"), el("ol", { class: "as-plan" }, ...(data.steps || []).map((s) => el("li", {}, String(s)))));
       case "tool_call":
-        return row(
-          "tool",
-          el("details", {}, el("summary", {}, "→ ", el("span", { class: "as-tool" }, data.tool || "tool")), "arguments" in data ? pre(data.arguments) : pre(data))
-        );
+        return row("tool", line("▶", toolText(data.tool)), details("arguments" in data ? data.arguments : data));
       case "tool_result": {
-        const parts = [data.state, data.error_code ? `error ${data.error_code}` : null].filter(Boolean).join(" · ");
-        return row(
-          "tool",
-          el(
-            "details",
-            {},
-            el("summary", {}, "← ", el("span", { class: "as-tool" }, data.tool || "result"), parts ? el("span", { class: "hint" }, ` ${parts}`) : null),
-            e.text ? el("div", { class: "as-text" }, e.text) : null,
-            Object.keys(data).length ? pre(data) : null
-          )
-        );
+        const name = toolText(data.tool);
+        const view = data.model_view;
+        const state = data.state;
+        if (state === "succeeded") return row("tool", line("✓", `Done: ${name}.`, highlights(view)), details(view));
+        const why = errorMessage(view) || e.text || (data.error_code ? `Error ${data.error_code}.` : "");
+        const verb = { rejected: "You rejected", refused: "Not run", deferred: "Postponed", cancelled: "Cancelled", unknown_outcome: "Unclear outcome" }[state] || "Failed";
+        return row("error", line("✗", `${verb}: ${name}.`, why), details(view));
       }
+      case "approval_request": {
+        const why = WHY_APPROVAL[data.reason] || "it needs your OK";
+        return row("attention", line("⏸", `Waiting for your approval: ${toolText(data.tool)}.`, `Asked because ${why}. Use the card above.`));
+      }
+      case "approval_decision": {
+        const name = toolText(data.tool);
+        if (data.status === "expired") return row("event", line("⌛", `The approval expired: ${name}.`, "Ask the assistant to try again."));
+        const text = { approve: `You approved: ${name}.`, reject: `You rejected: ${name}.`, edit: `You edited the settings of: ${name}.` }[data.decision];
+        return row("event", line(data.decision === "reject" ? "✗" : "✓", text || `Decision on ${name}: ${data.status || "recorded"}.`));
+      }
+      case "status": {
+        if (typeof data.local_files === "number") return row("event", line("•", `Shared the details of ${data.local_files} file(s).`));
+        const text = STATUS_TEXT[data.status] || String(data.status || "").replace(/_/g, " ");
+        return row("event", line("•", `Status: ${text}.`));
+      }
+      case "mode": {
+        const mode = data.mode === "autopilot" ? "Autopilot (runs steps without asking, within the limit)" : "Supervised (asks before each paid step)";
+        return row("event", line("•", `Mode: ${mode}.`));
+      }
+      case "limit_stop":
+        return row("error", line("■", `Stopped at a limit: ${e.text || data.limit || ""}`));
+      case "job_update":
+        return row("event", line("•", e.text || "A job changed state."));
       case "final_answer":
-        return row("event", el("span", { class: "hint" }, "Final answer (shown below)."));
+        return row("event", line("•", "The answer is ready. It is shown below."));
       case "error":
-        return row("error", el("span", {}, e.text || short(data)));
+        return row("error", line("!", e.text || "Something went wrong."), details(data));
       default: {
         const name = String(e.kind || "event").replace(/_/g, " ");
-        return row("event", el("span", { class: "hint" }, `${name}: `), el("span", {}, e.text || short(data)));
+        return row("event", line("•", e.text || name), details(data));
       }
     }
   }

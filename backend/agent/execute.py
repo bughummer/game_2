@@ -27,6 +27,7 @@ from backend.agent.inputs import InputRejection, ToolInputs
 from backend.agent.tools import ToolContext, ToolOutput, ToolSpec
 from backend.audit import AuditWriteError
 from backend.auth import Principal
+from backend.aws.images import ImageResolutionError
 from backend.errors import AppError
 from backend.orchestration.guards import GuardViolation
 from backend.orchestration.sagemaker import OrchestrationError
@@ -138,6 +139,18 @@ class ToolExecutor:
             return ExecutionResult(error=ToolError(exc.code, exc.message, dict(exc.details)))
         except (GuardViolation, OrchestrationError) as exc:
             return ExecutionResult(error=ToolError(exc.code, exc.message), error_kind="guard")
+        except ImageResolutionError as exc:
+            # A setup problem (no stage image), not a transient one: say so plainly, so the model
+            # tells the user instead of retrying the same call. The message names no secret.
+            return ExecutionResult(
+                error=ToolError(
+                    exc.code,
+                    f"{exc.message} This is a platform setup problem; retrying will not help. "
+                    "Tell the user.",
+                    {"region": exc.region},
+                ),
+                error_kind="guard",
+            )
         except Exception as exc:
             # Handler exceptions can embed credentials or raw data in their messages.
             LOGGER.error("Tool %s failed unexpectedly (%s)", spec.name, type(exc).__name__)

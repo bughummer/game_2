@@ -76,3 +76,39 @@ echo "HOST_GID=$(id -g)" >> .env
 Running as your user keeps the token files owned by you, so your own `aws` command can still read
 and renew them. A new `aws sso login --profile <name> --use-device-code` is needed only when the
 SSO session itself ends. For a server that stays up, use a role instead (`ML_FACTORY_AWS_ROLE_ARN`).
+
+## Stage image (what the SageMaker jobs run)
+
+Every job starts `python -m jobs.<stage>.main`, so the job image must contain this project's
+`jobs/` and `ml_engine/`. The stock AWS XGBoost image does not, so build `container/Dockerfile` and
+push it to ECR. The job role (`infra/iam/sagemaker_job_policy.json`) may pull only the repository
+named in `${ECR_REPOSITORY_ARN}`; the commands below use `ml-factory-stage`.
+
+From the repository root on a machine with Docker and an AWS login:
+
+```bash
+ACCOUNT=$(aws sts get-caller-identity --profile canvas --query Account --output text)
+REGION=us-east-1
+REPO=$ACCOUNT.dkr.ecr.$REGION.amazonaws.com/ml-factory-stage
+
+aws ecr create-repository --repository-name ml-factory-stage --region $REGION --profile canvas \
+  --image-scanning-configuration scanOnPush=true || true   # "already exists" is fine
+aws ecr get-login-password --region $REGION --profile canvas \
+  | docker login --username AWS --password-stdin $ACCOUNT.dkr.ecr.$REGION.amazonaws.com
+
+docker build -f container/Dockerfile \
+  --build-arg http_proxy=$http_proxy --build-arg https_proxy=$https_proxy \
+  -t $REPO:latest .
+docker push $REPO:latest
+
+aws ecr describe-images --repository-name ml-factory-stage --region $REGION --profile canvas \
+  --image-ids imageTag=latest --query 'imageDetails[0].imageDigest' --output text
+```
+
+Put the digest in `.env.docker`, then `docker compose up -d`:
+
+```
+ML_FACTORY_STAGE_IMAGE_URI=<ACCOUNT>.dkr.ecr.us-east-1.amazonaws.com/ml-factory-stage@sha256:<DIGEST>
+```
+
+Rebuild and push after any change to `jobs/` or `ml_engine/`, and update the digest.
