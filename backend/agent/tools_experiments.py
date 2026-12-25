@@ -151,10 +151,55 @@ def get_leakage_findings(ctx: ToolContext, args: ExperimentArgs) -> ToolOutput:
     )
 
 
-def get_feature_review(ctx: ToolContext, args: ExperimentArgs) -> ToolOutput:
-    return ToolOutput(
-        data=ctx.services.experiments.feature_review(args.experiment_id).model_dump(mode="json")
+MAX_REVIEW_PAGE = 200
+#: The fields of one row in ``compact`` mode: enough to decide keep or drop.
+_COMPACT_FIELDS = ("feature", "selected", "dtype", "leakage_risk", "recommended_action")
+
+
+class FeatureReviewArgs(_Args):
+    experiment_id: ExperimentId
+    offset: int = Field(default=0, ge=0, description="First row of the page (0-based).")
+    limit: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_REVIEW_PAGE,
+        description="Rows per page. Omit for the whole table (small datasets only).",
     )
+    compact: bool = Field(default=False, description="Short rows: name, dtype, risk, advice.")
+    risky_only: bool = Field(
+        default=False,
+        description="Only columns with a non-low leakage risk or a non-keep recommendation.",
+    )
+
+
+def _is_risky(row: dict[str, Any]) -> bool:
+    risk = str(row.get("leakage_risk", "")).lower()
+    action = str(row.get("recommended_action", "")).lower()
+    return risk not in {"", "none", "low"} or action not in {"", "keep", "include"}
+
+
+def get_feature_review(ctx: ToolContext, args: FeatureReviewArgs) -> ToolOutput:
+    data = ctx.services.experiments.feature_review(args.experiment_id).model_dump(mode="json")
+    paged = args.limit is not None or args.offset or args.compact or args.risky_only
+    if not paged:
+        return ToolOutput(data=data)  # unchanged for a plain call
+    rows = data.pop("features")
+    if args.risky_only:
+        rows = [r for r in rows if _is_risky(r)]
+    total = len(rows)
+    limit = args.limit or MAX_REVIEW_PAGE
+    page = rows[args.offset : args.offset + limit]
+    if args.compact:
+        page = [{k: r.get(k) for k in _COMPACT_FIELDS} for r in page]
+    end = args.offset + len(page)
+    data.update(
+        features=page,
+        total_features=total,
+        offset=args.offset,
+        returned=len(page),
+        next_offset=end if end < total else None,
+    )
+    return ToolOutput(data=data)
 
 
 def set_business_context(ctx: ToolContext, args: SetBusinessContextArgs) -> ToolOutput:
@@ -240,9 +285,13 @@ def register(registry: ToolRegistry, services: Any) -> None:
         "get_feature_review",
         classes=[ToolClass.READ],
         description=(
-            "Get the feature review table: profile, leakage verdict and recommendation per column."
+            "Get the feature review table: profile, leakage verdict and recommendation per column. "
+            "For a wide dataset, read it in pages: set limit (up to 200) and offset; the result "
+            "gives total_features and next_offset. compact=true returns short rows, so more "
+            "columns fit. Filter with risky_only=true to see only columns with a leakage risk "
+            "or an exclude recommendation."
         ),
-        input_model=ExperimentArgs,
+        input_model=FeatureReviewArgs,
         handler=get_feature_review,
         flags=_EXPERIMENT_READ,
     )

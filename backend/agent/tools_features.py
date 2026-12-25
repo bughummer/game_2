@@ -21,7 +21,7 @@ selection. Ownership and the experiment link are checked by the shell (``experim
 
 from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from backend.agent.tools import (
     AwaitedJobSpec,
@@ -30,6 +30,7 @@ from backend.agent.tools import (
     ToolOutput,
     ToolRegistry,
 )
+from backend.errors import ValidationError
 from backend.schemas import ApproveProposalsRequest, ProposeFeaturesRequest
 from ml_engine.contracts.agent import ToolClass
 from ml_engine.contracts.execution import WorkflowKind
@@ -93,14 +94,33 @@ class ApproveFeaturesArgs(_Args):
 
 class DecideFeaturesArgs(_Args):
     experiment_id: ExperimentId
-    selected_features: list[FeatureName] = Field(
+    selected_features: list[FeatureName] | None = Field(
+        default=None,
         min_length=1,
         max_length=MAX_FEATURE_NAMES,
-        description="The features to keep. Every other candidate column is excluded.",
+        description=(
+            "The exact list of features to keep; every other candidate column is excluded. "
+            "Give this OR exclude_features, not both."
+        ),
+    )
+    exclude_features: list[FeatureName] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_FEATURE_NAMES,
+        description=(
+            "Keep every candidate column EXCEPT these. Use this to drop a few columns from a "
+            "wide dataset without listing the ones you keep. Unknown names are refused."
+        ),
     )
     exclusion_reasons: dict[FeatureName, ReasonText] | None = Field(
         default=None, description="Optional reason per excluded feature."
     )
+
+    @model_validator(mode="after")
+    def _exactly_one_list(self) -> "DecideFeaturesArgs":
+        if (self.selected_features is None) == (self.exclude_features is None):
+            raise ValueError("Give exactly one of selected_features or exclude_features.")
+        return self
 
 
 # --- handlers ------------------------------------------------------------------------------
@@ -162,18 +182,47 @@ def approve_features(ctx: ToolContext, args: ApproveFeaturesArgs) -> ToolOutput:
     )
 
 
+def _candidates(ctx: ToolContext, experiment_id: str) -> list[str]:
+    """Every candidate column, in review order: what ``save_features`` selects from."""
+    review = ctx.services.experiments.feature_review(experiment_id)
+    return [item.feature for item in review.features]
+
+
+def _resolved_selection(ctx: ToolContext, args: DecideFeaturesArgs) -> list[str]:
+    """The keep-list: given directly, or every candidate minus ``exclude_features``."""
+    if args.selected_features is not None:
+        return list(args.selected_features)
+    candidates = _candidates(ctx, args.experiment_id)
+    known = set(candidates)
+    unknown = [name for name in args.exclude_features or [] if name not in known]
+    if unknown:
+        raise ValidationError(
+            "These columns are not candidates of this experiment, so nothing was changed: "
+            + ", ".join(unknown[:20]),
+            {"unknown": unknown[:20]},
+        )
+    drop = set(args.exclude_features or [])
+    keep = [name for name in candidates if name not in drop]
+    if not keep:
+        raise ValidationError("Excluding these columns would leave no feature to train on.")
+    return keep
+
+
 def decide_features(ctx: ToolContext, args: DecideFeaturesArgs) -> ToolOutput:
     selection = ctx.services.experiments.save_features(
         args.experiment_id,
-        selected_features=list(args.selected_features),
+        selected_features=_resolved_selection(ctx, args),
         exclusion_reasons=args.exclusion_reasons,
         user=ctx.principal.user,
     )
+    excluded = list(selection.excluded_features)
     return ToolOutput(
         data={
             "experiment_id": args.experiment_id,
             "selected_count": len(selection.selected_features),
-            "excluded_count": len(selection.excluded_features),
+            "excluded_count": len(excluded),
+            # Small enough to show, and what the user wants to check after a drop.
+            "excluded_features": excluded[:50],
         },
         audit_detail={"selected": str(len(selection.selected_features))},
     )
@@ -186,14 +235,16 @@ def decide_features_protected(ctx: ToolContext, args: DecideFeaturesArgs) -> boo
     """True unless the selection keeps every candidate column. Fails closed.
 
     The candidates are the feature review's rows: every dataset column except the target, plus
-    every approved derived feature. This is the set ``save_features`` excludes from.
+    every approved derived feature. This is the set ``save_features`` excludes from. An
+    ``exclude_features`` call always excludes something, so it is always protected.
     """
+    if args.exclude_features:
+        return True
     try:
-        review = ctx.services.experiments.feature_review(args.experiment_id)
-        candidates = {item.feature for item in review.features}
+        candidates = set(_candidates(ctx, args.experiment_id))
         if not candidates:
             return True
-        return not candidates.issubset(set(args.selected_features))
+        return not candidates.issubset(set(args.selected_features or []))
     except Exception:
         return True
 
@@ -289,8 +340,10 @@ def register(registry: ToolRegistry, services: Any) -> None:
         "decide_features",
         classes=[ToolClass.MUTATING],
         description=(
-            "Save the feature keep/exclude decision. selected_features is the exact list to "
-            "keep; every other candidate column is excluded. Excluding any column needs the "
+            "Save the feature keep/exclude decision. Either selected_features (the exact list "
+            "to keep; every other candidate is excluded) or exclude_features (keep every "
+            "candidate except these: best for dropping a few columns from a wide dataset, "
+            "since you do not need to see every column). Excluding any column needs the "
             "user's approval."
         ),
         input_model=DecideFeaturesArgs,

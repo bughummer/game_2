@@ -141,6 +141,8 @@ def test_decide_features_saves_the_selection_with_route_audit_keys(
         experiment_id=experiment_id,
         selected_features=candidates[:2],
     )
+    excluded = out.data.pop("excluded_features")
+    assert set(excluded) == set(candidates) - set(candidates[:2])
     assert out.data == {
         "experiment_id": experiment_id,
         "selected_count": 2,
@@ -180,7 +182,9 @@ def test_define_then_approve_and_reads_leave_the_selection_alone(
     assert defined.data["profiling_execution_id"] is None and defined.awaited == ()
     assert defined.audit_detail == {"added": "charges_per_tenure", "refused": "0"}
 
-    proposals = _call(registry, inline_container, "get_feature_proposals", experiment_id=experiment_id)
+    proposals = _call(
+        registry, inline_container, "get_feature_proposals", experiment_id=experiment_id
+    )
     assert [c["name"] for c in proposals.data["candidates"]] == ["charges_per_tenure"]
     assert stored_selection() == before
 
@@ -223,3 +227,76 @@ def test_excluding_any_candidate_requires_approval(candidates, data, mode):
     assert protected == (chosen != candidates)
     if protected:
         assert gate(_inp(spec, mode, protected=protected)).action == APP
+
+
+# --- exclude_features: drop a few columns without listing the ones kept ----------------------
+
+
+def test_exclude_features_keeps_every_other_candidate(registry, inline_container, experiment_id):
+    spec = registry.get("decide_features")
+    candidates = _candidates(inline_container, experiment_id)
+    drop = candidates[0]
+    args = spec.input_model(experiment_id=experiment_id, exclude_features=[drop])
+
+    assert spec.protected(_ctx(inline_container), args) is True  # it excludes something
+    out = spec.handler(_ctx(inline_container), args)
+
+    assert out.data["excluded_features"] == [drop]
+    assert out.data["selected_count"] == len(candidates) - 1
+    kept = {
+        f.feature
+        for f in inline_container.experiments.feature_review(experiment_id).features
+        if f.selected
+    }
+    assert kept == set(candidates) - {drop}
+
+
+def test_exclude_features_refuses_unknown_names_and_changes_nothing(
+    registry, inline_container, experiment_id
+):
+    from backend.errors import ValidationError
+
+    spec = registry.get("decide_features")
+    before = inline_container.experiments.feature_review(experiment_id).model_dump()
+    args = spec.input_model(experiment_id=experiment_id, exclude_features=["no_such_column"])
+
+    with pytest.raises(ValidationError, match="no_such_column"):
+        spec.handler(_ctx(inline_container), args)
+    assert inline_container.experiments.feature_review(experiment_id).model_dump() == before
+
+
+def test_decide_features_needs_exactly_one_list():
+    from pydantic import ValidationError as PydanticValidationError
+
+    model = tools_features.DecideFeaturesArgs
+    with pytest.raises(PydanticValidationError):
+        model.model_validate({"experiment_id": "e"})
+    with pytest.raises(PydanticValidationError):
+        model.model_validate(
+            {"experiment_id": "e", "selected_features": ["a"], "exclude_features": ["b"]}
+        )
+    assert model.model_validate({"experiment_id": "e", "exclude_features": ["b"]})
+
+
+def test_feature_review_pages_cover_every_column_once(inline_container, experiment_id):
+    from backend.agent import tools_experiments
+
+    review = tools_experiments.get_feature_review
+    model = tools_experiments.FeatureReviewArgs
+    every = _candidates(inline_container, experiment_id)
+
+    seen: list[str] = []
+    offset: int | None = 0
+    while offset is not None:
+        page = review(
+            _ctx(inline_container),
+            model(experiment_id=experiment_id, offset=offset, limit=3, compact=True),
+        ).data
+        assert page["total_features"] == len(every)
+        assert set(page["features"][0]) == set(tools_experiments._COMPACT_FIELDS)
+        seen.extend(row["feature"] for row in page["features"])
+        offset = page["next_offset"]
+
+    assert seen == every
+    full = review(_ctx(inline_container), model(experiment_id=experiment_id)).data
+    assert "total_features" not in full  # a plain call is unchanged
