@@ -332,6 +332,7 @@
         counter("Turns", `${c.converse_turns} / ${l.max_converse_turns}`)
       ),
     ];
+    if (v.activity) kids.push(activityBlock(v.activity));
     if (v.plan && v.plan.length) {
       kids.push(label("Plan"), el("ol", { class: "as-plan" }, ...v.plan.map((s) => el("li", {}, s))));
     }
@@ -363,6 +364,97 @@
     S.N.head.replaceChildren(...kids);
     const finished = v.status === "completed" || v.status === "cancelled";
     S.N.cancel.hidden = finished;
+  }
+
+  // --- activity: what is happening now, for how long, and where in the workflow -----------
+  const PHASE_TEXT = {
+    thinking: "Thinking",
+    running_tool: "Running a step",
+    waiting_for_approval: "Waiting for you",
+    waiting_for_user: "Waiting for your answer",
+    waiting_for_job: "SageMaker job running",
+    ready_to_resume: "Resuming",
+    uploading: "Uploading",
+    stalled: "Not running",
+    completed: "Finished",
+    failed: "Failed",
+    cancelled: "Cancelled",
+  };
+
+  function elapsed(seconds) {
+    const s = Math.max(0, Math.floor(seconds));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
+    return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
+  }
+
+  function activityBlock(a) {
+    // The server sends when the phase began; the age uses this browser's clock (re-rendered on
+    // every poll). A small clock difference between server and browser only shifts the age.
+    const age = (Date.now() - Date.parse(a.since)) / 1000;
+    const limit = a.stuck_after_seconds;
+    const stuck = limit !== null && limit !== undefined && age > limit;
+    const ended = a.phase === "completed" || a.phase === "failed" || a.phase === "cancelled";
+    const tone = stuck ? "fail" : ended ? (a.phase === "completed" ? "ok" : "fail") : "run";
+    const stages = el(
+      "ol",
+      { class: "as-stages", "aria-label": "Workflow stages" },
+      ...a.stages.map((s) => el("li", { class: `as-stage as-stage-${s.state}`, title: s.state }, s.name))
+    );
+    const now = el(
+      "div",
+      { class: `as-now as-now-${tone}`, role: "status" },
+      badge(PHASE_TEXT[a.phase] || a.phase, tone),
+      el("span", {}, ` ${a.detail}`),
+      ended ? null : el("span", { class: "hint" }, ` · for ${elapsed(age)}`)
+    );
+    const kids = [stages, now];
+    if (stuck) {
+      kids.push(
+        el(
+          "div",
+          { class: "as-stuck" },
+          el("strong", {}, "This may be stuck. "),
+          el("span", {}, stuckHint(a.phase)),
+          a.phase === "waiting_for_job"
+            ? null
+            : el(
+                "button",
+                {
+                  class: "ghost",
+                  style: "margin-left:10px",
+                  onclick: () =>
+                    attempt(async () => {
+                      apply(await api.post(`/agent/sessions/${S.sid}/resume`));
+                      restart();
+                    }),
+                },
+                "Resume"
+              )
+        )
+      );
+    }
+    return el("div", { class: "as-activity" }, ...kids);
+  }
+
+  function stuckHint(phase) {
+    switch (phase) {
+      case "stalled":
+        return "Nothing is driving this session, for example after a server restart. Resume continues it.";
+      case "thinking":
+        return "The model has not answered for a while. Check the server log, then Resume.";
+      case "running_tool":
+        return "A step has run for a long time. Check the server log for errors, then Resume.";
+      case "uploading":
+        return "The upload has not finished. Keep this page open, or pick the file again.";
+      case "ready_to_resume":
+        return "The jobs ended but the assistant did not continue. Resume continues it.";
+      case "waiting_for_job":
+        return "The job has run for hours. Check it in the SageMaker console; it may still be working.";
+      default:
+        return "Check the server log.";
+    }
   }
 
   function cancelControls() {

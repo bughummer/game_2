@@ -12,6 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from backend.agent.activity import ActivityView, build_activity
 from ml_engine.contracts.agent import (
     ApprovalRequest,
     ApprovalStatus,
@@ -115,6 +116,8 @@ class SessionView(BaseModel):
     final_answer: FinalAnswer | None = None
     created_at: str
     last_activity_at: str
+    #: What the session is doing now and how far the workflow has come (``activity.py``).
+    activity: ActivityView | None = None
 
 
 def _approval_view(a: ApprovalRequest) -> ApprovalView:
@@ -131,9 +134,7 @@ def _approval_view(a: ApprovalRequest) -> ApprovalView:
         status=a.status.value,
         created_at=a.created_at.isoformat(),
         expires_at=a.expires_at.isoformat(),
-        edited_arguments=(
-            _scrub(a.edited_arguments) if a.edited_arguments is not None else None
-        ),
+        edited_arguments=(_scrub(a.edited_arguments) if a.edited_arguments is not None else None),
         edited_hash=a.edited_hash,
         review=_scrub(a.review) if a.review is not None else None,
     )
@@ -198,4 +199,10 @@ def build_view(session: Session, after_seq: int = 0) -> SessionView:
         final_answer=session.final_answer,
         created_at=session.created_at.isoformat(),
         last_activity_at=session.last_activity_at.isoformat(),
+        activity=_scrubbed_activity(session),
     )
+
+
+def _scrubbed_activity(session: Session) -> ActivityView:
+    activity = build_activity(session)
+    return activity.model_copy(update={"detail": _scrub_text(activity.detail)})
