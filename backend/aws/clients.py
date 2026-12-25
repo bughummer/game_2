@@ -68,4 +68,10 @@ def botocore_config(settings: Settings, **overrides: Any) -> Any:
 
 def build_client(service: str, settings: Settings, **overrides: Any) -> Any:
     """A retry-configured, proxy-aware, credential-aware boto3 client."""
+    if service == "s3":
+        # Pre-signed upload/download URLs must be SigV4. botocore can fall back to SigV2 for
+        # S3 pre-signing, and SigV2 signs Content-Type: the browser then sends its own type
+        # (text/csv, application/vnd.ms-excel, ...) and S3 answers SignatureDoesNotMatch.
+        # SigV4 query signing leaves Content-Type unsigned, so any browser upload matches.
+        overrides.setdefault("signature_version", "s3v4")
     return build_session(settings).client(service, config=botocore_config(settings, **overrides))
