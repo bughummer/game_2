@@ -56,3 +56,23 @@ from `infra/librechat/librechat.mcp.example.yaml` to `librechat.yaml` with
   reinstall, restart.
 - On Windows, run the same command (`.venv\Scripts\python -m mcp_server.app`) as a service with
   a service wrapper such as NSSM, with the same environment variables.
+
+## Docker with an SSO login (pilot)
+
+`docker-compose.yml` runs the app as your own host user and mounts your AWS login:
+
+- `~/.aws/config` read-only (the profile named by `ML_FACTORY_AWS_PROFILE`);
+- `~/.aws/sso` writable, because the AWS SDK renews the token's short-lived part about every hour
+  and writes it back to `~/.aws/sso/cache`. A read-only mount fails with
+  `Read-only file system: '/home/app/.aws/sso/cache/...tmp'` (or `/root/...` on older setups).
+
+Once, in the project folder on the server (`.env` is git-ignored):
+
+```bash
+echo "HOST_UID=$(id -u)" >> .env
+echo "HOST_GID=$(id -g)" >> .env
+```
+
+Running as your user keeps the token files owned by you, so your own `aws` command can still read
+and renew them. A new `aws sso login --profile <name> --use-device-code` is needed only when the
+SSO session itself ends. For a server that stays up, use a role instead (`ML_FACTORY_AWS_ROLE_ARN`).

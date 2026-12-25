@@ -1,5 +1,3 @@
-version: '3'
-
 services:
   app:
     build:
@@ -19,6 +17,13 @@ services:
       - https_proxy=http://10.0.139.93:8080
       - NO_PROXY=localhost,127.0.0.1
       - ML_FACTORY_AGENT_ENABLED=true
+      # The AWS SDK looks for ~/.aws, so HOME points at the mounted folder below.
+      - HOME=/home/app
+      # Libraries that keep a cache under HOME (matplotlib) write it here instead.
+      - MPLCONFIGDIR=/tmp/matplotlib
+    # Run as the host user, so the SSO token the SDK refreshes stays readable by your own
+    # `aws` command. Set HOST_UID and HOST_GID once in .env (see infra/server/README.md).
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     restart: unless-stopped
     deploy:
       resources:
@@ -28,10 +33,12 @@ services:
     networks:
       - dev_network
     volumes:
-      # The AWS profile named in .env.docker (ML_FACTORY_AWS_PROFILE) is read from the container
-      # user's home. The SSO login token is looked up in ~/.aws/sso/cache, a path the AWS SDK
-      # fixes, so the folder must be mounted at /root/.aws (the image runs as root).
-      - ${HOME}/.aws:/root/.aws:ro
+      # The AWS profile named in .env.docker (ML_FACTORY_AWS_PROFILE) is read from ~/.aws/config,
+      # read-only. The SSO token lives in ~/.aws/sso/cache, a path the AWS SDK fixes; the SDK
+      # renews the token's short-lived part about every hour and must write it back, so that
+      # folder is writable. A new `aws sso login` is needed only when the SSO session ends.
+      - ${HOME}/.aws/config:/home/app/.aws/config:ro
+      - ${HOME}/.aws/sso:/home/app/.aws/sso
 
 networks:
   dev_network:
