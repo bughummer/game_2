@@ -35,6 +35,11 @@ COPY scripts ./scripts
 
 RUN pip install --no-cache-dir ".[backend,mcp,cli,models,dictionary]"
 
+# COPY keeps the files' host permissions, which can be owner-only (a shared folder's umask). The
+# app runs as the host user (docker-compose.yml `user:`), not root, so make the code readable
+# (and folders enterable) by everyone. Nothing becomes writable.
+RUN chmod -R a+rX /app
+
 ENV PYTHONUNBUFFERED=1
 
 EXPOSE 8000
