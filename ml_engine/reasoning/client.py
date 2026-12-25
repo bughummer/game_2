@@ -42,19 +42,33 @@ class BedrockReasoningClient:
             "system": system_prompt,
             "messages": [{"role": "user", "content": [{"type": "text", "text": user_prompt}]}],
         }
+        if getattr(self, "_omit_temperature", False):
+            body.pop("temperature")
         try:
-            response = self._client.invoke_model(
-                modelId=self.model_id,
-                body=json.dumps(body),
-                contentType="application/json",
-                accept="application/json",
-            )
+            try:
+                response = self._invoke(body)
+            except Exception as exc:
+                # ML Factory 2.0 (additive): newer models refuse a sampling temperature. Drop it
+                # for this client's lifetime and send once more; any other error is unchanged.
+                if "temperature" not in body or "temperature" not in str(exc).lower():
+                    raise
+                self._omit_temperature = True
+                body.pop("temperature")
+                response = self._invoke(body)
             payload = json.loads(response["body"].read())
         except Exception as exc:
             raise ReasoningUnavailableError(
                 f"The reasoning model could not be invoked: {type(exc).__name__}: {exc}"
             ) from exc
         return _extract_text(payload)
+
+    def _invoke(self, body: dict[str, Any]) -> Any:
+        return self._client.invoke_model(
+            modelId=self.model_id,
+            body=json.dumps(body),
+            contentType="application/json",
+            accept="application/json",
+        )
 
 
 def _extract_text(payload: dict[str, Any]) -> str:

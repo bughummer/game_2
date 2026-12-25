@@ -58,8 +58,13 @@ class ToolUseRequest:
 
 @dataclass(frozen=True, slots=True)
 class TokenUsage:
+    #: Every input token the model read this turn, cached or not (what the context holds).
     input_tokens: int
     output_tokens: int
+    #: Of ``input_tokens``: read from Bedrock's prompt cache (billed at about a tenth).
+    cache_read_input_tokens: int = 0
+    #: Of ``input_tokens``: written to the prompt cache (billed at about 1.25 times).
+    cache_write_input_tokens: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,7 +194,13 @@ def build_request(
     messages: Sequence[ConverseMessage],
     tools: Sequence[ToolDefinition],
     max_tokens: int,
+    *,
+    prompt_cache: bool = False,
 ) -> dict[str, Any]:
+    """The Converse request. ``prompt_cache`` marks the fixed part (tool list, then system
+    prompt) as cacheable, so later turns read it from Bedrock's cache instead of paying for it
+    again. Bedrock orders a request tools, system, messages, so each cache point covers all
+    that comes before it. The model sees exactly the same input either way."""
     request: dict[str, Any] = {
         "modelId": model_id,
         "system": [{"text": system}],
@@ -211,7 +222,23 @@ def build_request(
                 for t in tools
             ]
         }
+    if prompt_cache:
+        if tools:
+            request["toolConfig"]["tools"].append(dict(CACHE_POINT))
+        request["system"].append(dict(CACHE_POINT))
     return request
+
+
+#: A Converse cache point block. Everything before it in the request is cached by Bedrock.
+CACHE_POINT: dict[str, Any] = {"cachePoint": {"type": "default"}}
+
+
+def _strip_cache_points(request: dict[str, Any]) -> None:
+    """Remove every cache point, for a model that refuses them."""
+    request["system"] = [b for b in request["system"] if "cachePoint" not in b]
+    tool_config = request.get("toolConfig")
+    if tool_config:
+        tool_config["tools"] = [t for t in tool_config["tools"] if "cachePoint" not in t]
 
 
 def parse_response(response: dict[str, Any], model_id: str) -> ConverseTurn:
@@ -239,8 +266,14 @@ def parse_response(response: dict[str, Any], model_id: str) -> ConverseTurn:
         tool_uses=tuple(uses),
         stop_reason=stop,
         usage=TokenUsage(
-            input_tokens=int(usage.get("inputTokens", 0)),
+            # Bedrock reports cached tokens apart from ``inputTokens``; the total is what the
+            # context holds, which the compaction estimate and the counters rely on.
+            input_tokens=int(usage.get("inputTokens", 0))
+            + int(usage.get("cacheReadInputTokens", 0) or 0)
+            + int(usage.get("cacheWriteInputTokens", 0) or 0),
             output_tokens=int(usage.get("outputTokens", 0)),
+            cache_read_input_tokens=int(usage.get("cacheReadInputTokens", 0) or 0),
+            cache_write_input_tokens=int(usage.get("cacheWriteInputTokens", 0) or 0),
         ),
         model_id=model_id,
     )
@@ -261,6 +294,21 @@ def _error_message(exc: BaseException) -> str:
     if isinstance(response, dict):
         return str((response.get("Error") or {}).get("Message", ""))
     return ""
+
+
+def _rejects_temperature(exc: BaseException) -> bool:
+    """A ValidationException saying the model does not accept a ``temperature``."""
+    return (
+        _error_code(exc) == "ValidationException" and "temperature" in _error_message(exc).lower()
+    )
+
+
+def _rejects_cache_point(exc: BaseException) -> bool:
+    """A ValidationException saying the model does not accept prompt-cache points."""
+    message = _error_message(exc).lower()
+    return _error_code(exc) == "ValidationException" and (
+        "cachepoint" in message or "cache point" in message or "caching" in message
+    )
 
 
 def _looks_unsupported(message: str) -> bool:
@@ -302,13 +350,18 @@ class BedrockConverseClient:
         backoff_seconds: float,
         sleep: Callable[[float], None] = time.sleep,
         client_factory: Callable[[], Any] | None = None,
+        prompt_cache: bool = False,
     ) -> None:
         self._client = client
+        #: Cleared the first time the model refuses cache points.
+        self._prompt_cache = prompt_cache
         self._factory = client_factory
         self.model_id = model_id
         self._retries = max(0, retries)
         self._backoff = backoff_seconds
         self._sleep = sleep
+        #: Cleared the first time the model refuses ``temperature`` (some newer models do).
+        self._send_temperature = True
 
     @classmethod
     def from_settings(
@@ -331,6 +384,7 @@ class BedrockConverseClient:
             backoff_seconds=settings.agent_converse_backoff_seconds,
             sleep=sleep,
             client_factory=factory,
+            prompt_cache=settings.agent_prompt_cache,
         )
 
     def _boto(self) -> Any:
@@ -348,7 +402,11 @@ class BedrockConverseClient:
         tools: Sequence[ToolDefinition],
         max_tokens: int,
     ) -> ConverseTurn:
-        request = build_request(self.model_id, system, messages, tools, max_tokens)
+        request = build_request(
+            self.model_id, system, messages, tools, max_tokens, prompt_cache=self._prompt_cache
+        )
+        if not self._send_temperature:
+            request["inferenceConfig"].pop("temperature", None)
         attempt = 0
         while True:
             try:
@@ -357,6 +415,22 @@ class BedrockConverseClient:
             except ConverseError:
                 raise
             except Exception as exc:  # classified, then re-raised sanitised
+                if _rejects_temperature(exc) and "temperature" in request["inferenceConfig"]:
+                    # Newer models refuse a sampling temperature. Drop it for this client's
+                    # lifetime and resend at once; this is not a retry of a failed call.
+                    LOGGER.info("Model %s refuses temperature; sending without it", self.model_id)
+                    self._send_temperature = False
+                    request["inferenceConfig"].pop("temperature", None)
+                    continue
+                if self._prompt_cache and _rejects_cache_point(exc):
+                    # Not every model supports prompt caching. Same rule as temperature: drop
+                    # the cache points for this client's lifetime and resend at once.
+                    LOGGER.info(
+                        "Model %s refuses prompt caching; sending without it", self.model_id
+                    )
+                    self._prompt_cache = False
+                    _strip_cache_points(request)
+                    continue
                 error = classify_error(exc, self.model_id)
                 LOGGER.warning(
                     "Converse call failed: %s model=%s code=%s",

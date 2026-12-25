@@ -164,6 +164,11 @@ class Settings(BaseSettings):
     #: Empty falls back to ``bedrock_model_id`` (see ``effective_agent_model_id``).
     agent_model_id: str = ""
     agent_max_output_tokens: int = 2048
+    #: Mark the tool list and system prompt as cacheable in every Converse call, so turns after
+    #: the first read them from Bedrock's prompt cache (about a tenth of the input price; the
+    #: cache lives in Bedrock for ~5 minutes after its last use). A model that refuses cache
+    #: points is retried without them automatically.
+    agent_prompt_cache: bool = True
     agent_converse_retries: int = 3
     agent_converse_backoff_seconds: float = 1.0
     agent_converse_read_timeout_seconds: int = 120

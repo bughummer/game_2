@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 import pytest
@@ -229,3 +230,189 @@ def test_non_transient_error_is_raised_after_one_attempt_without_delay(code: str
     assert "secret detail" not in str(info.value)
     assert boto.attempts == 1
     assert delays == []
+
+
+# ----- models that refuse a sampling temperature --------------------------------------------
+
+
+class _RefusesTemperature:
+    """Raises Bedrock's ValidationException while a temperature is sent, then answers."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def converse(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(copy.deepcopy(kwargs))  # the client edits its request in place
+        if "temperature" in kwargs["inferenceConfig"]:
+            raise ClientError(
+                {
+                    "Error": {
+                        "Code": "ValidationException",
+                        "Message": "The model returned the following errors: `temperature` "
+                        "is deprecated for this model.",
+                    }
+                },
+                "Converse",
+            )
+        return {
+            "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1},
+        }
+
+
+def _ask(client: BedrockConverseClient) -> str:
+    return client.converse(
+        system="s",
+        messages=[ConverseMessage("user", (TextBlock("hi"),))],
+        tools=[],
+        max_tokens=16,
+    ).text
+
+
+def test_a_model_that_refuses_temperature_is_resent_without_it_and_remembered():
+    boto = _RefusesTemperature()
+    client = BedrockConverseClient(boto, model_id=MODEL_ID, retries=0, backoff_seconds=0)
+
+    assert _ask(client) == "ok"
+    assert _ask(client) == "ok"
+
+    # First call: refused with a temperature, resent without. Second call: none sent at all.
+    assert ["temperature" in c["inferenceConfig"] for c in boto.calls] == [True, False, False]
+    assert all(c["inferenceConfig"]["maxTokens"] == 16 for c in boto.calls)
+
+
+def test_another_validation_error_is_not_retried_without_temperature():
+    class Refuses:
+        calls = 0
+
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            Refuses.calls += 1
+            raise ClientError(
+                {"Error": {"Code": "ValidationException", "Message": "Malformed input request"}},
+                "Converse",
+            )
+
+    client = BedrockConverseClient(Refuses(), model_id=MODEL_ID, retries=0, backoff_seconds=0)
+
+    with pytest.raises(ConverseError):
+        _ask(client)
+    assert Refuses.calls == 1
+
+
+# ----- prompt caching -----------------------------------------------------------------------
+
+_CACHE = {"cachePoint": {"type": "default"}}
+_TOOL = ToolDefinition("list_datasets", "List datasets.", {"type": "object", "properties": {}})
+
+
+def _cached_response(read: int, write: int) -> dict[str, Any]:
+    return {
+        "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+        "stopReason": "end_turn",
+        "usage": {
+            "inputTokens": 7,
+            "outputTokens": 3,
+            "cacheReadInputTokens": read,
+            "cacheWriteInputTokens": write,
+        },
+    }
+
+
+def test_prompt_cache_marks_the_tools_and_the_system_prompt_last():
+    boto = FakeBoto(_cached_response(0, 100))
+    client = BedrockConverseClient(
+        boto, model_id=MODEL_ID, retries=0, backoff_seconds=0, prompt_cache=True
+    )
+
+    client.converse(
+        system="s", messages=[ConverseMessage("user", (TextBlock("hi"),))], tools=[_TOOL],
+        max_tokens=16,
+    )
+
+    request = boto.calls[0]
+    assert request["system"] == [{"text": "s"}, _CACHE]
+    assert request["toolConfig"]["tools"][-1] == _CACHE
+    assert request["toolConfig"]["tools"][0]["toolSpec"]["name"] == "list_datasets"
+    # The messages, which change every turn, carry no cache point.
+    assert all("cachePoint" not in b for m in request["messages"] for b in m["content"])
+
+
+def test_without_tools_only_the_system_prompt_is_marked():
+    boto = FakeBoto(_cached_response(0, 0))
+    client = BedrockConverseClient(
+        boto, model_id=MODEL_ID, retries=0, backoff_seconds=0, prompt_cache=True
+    )
+
+    _ask(client)
+
+    assert boto.calls[0]["system"] == [{"text": "s"}, _CACHE]
+    assert "toolConfig" not in boto.calls[0]
+
+
+def test_cached_tokens_count_toward_input_and_are_reported_apart():
+    boto = FakeBoto(_cached_response(read=16_000, write=0))
+    client = BedrockConverseClient(
+        boto, model_id=MODEL_ID, retries=0, backoff_seconds=0, prompt_cache=True
+    )
+
+    usage = client.converse(
+        system="s", messages=[ConverseMessage("user", (TextBlock("hi"),))], tools=[_TOOL],
+        max_tokens=16,
+    ).usage
+
+    assert usage.input_tokens == 16_007  # what the context holds: uncached + cached
+    assert (usage.cache_read_input_tokens, usage.cache_write_input_tokens) == (16_000, 0)
+    assert usage.output_tokens == 3
+
+
+def test_prompt_cache_is_off_unless_asked_for():
+    boto = FakeBoto(_cached_response(0, 0))
+    client = BedrockConverseClient(boto, model_id=MODEL_ID, retries=0, backoff_seconds=0)
+
+    _ask(client)
+
+    assert boto.calls[0]["system"] == [{"text": "s"}]
+
+
+def test_a_model_that_refuses_cache_points_is_resent_without_them_and_remembered():
+    class RefusesCache:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(copy.deepcopy(kwargs))
+            if any("cachePoint" in b for b in kwargs["system"]):
+                raise ClientError(
+                    {
+                        "Error": {
+                            "Code": "ValidationException",
+                            "Message": "This model doesn't support the cachePoint field.",
+                        }
+                    },
+                    "Converse",
+                )
+            return _cached_response(0, 0)
+
+    boto = RefusesCache()
+    client = BedrockConverseClient(
+        boto, model_id=MODEL_ID, retries=0, backoff_seconds=0, prompt_cache=True
+    )
+
+    _ask(client)
+    _ask(client)
+
+    marked = [any("cachePoint" in b for b in c["system"]) for c in boto.calls]
+    assert marked == [True, False, False]
+
+
+def test_the_setting_turns_the_cache_on_by_default():
+    from backend.config import Settings
+
+    assert Settings().agent_prompt_cache is True
+    client = BedrockConverseClient.from_settings(Settings(bedrock_model_id=MODEL_ID))
+    assert client._prompt_cache is True
+    off = BedrockConverseClient.from_settings(
+        Settings(bedrock_model_id=MODEL_ID, agent_prompt_cache=False)
+    )
+    assert off._prompt_cache is False
