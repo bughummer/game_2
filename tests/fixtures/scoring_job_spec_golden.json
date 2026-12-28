@@ -1,0 +1,100 @@
+{
+  "default_image": {
+    "AppSpecification": {
+      "ContainerArguments": [
+        "--experiment-id",
+        "exp-abc123",
+        "--artifact-base",
+        "s3://mlf-test-artifacts/ml-factory/experiments/exp-abc123",
+        "--scoring-id",
+        "score-0123456789abcdef"
+      ],
+      "ContainerEntrypoint": [
+        "python",
+        "-m",
+        "jobs.scoring.main"
+      ],
+      "ImageUri": "123456789012.dkr.ecr.us-east-1.amazonaws.com/ml-factory-stage@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "Environment": {
+      "ML_FACTORY_S3_SSE": "AES256",
+      "ML_FACTORY_STAGE_IMAGE_URI": "123456789012.dkr.ecr.us-east-1.amazonaws.com/ml-factory-stage@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "PYTHONUNBUFFERED": "1"
+    },
+    "ProcessingJobName": "mlf-exp-abc123-deadbeef-scoring",
+    "ProcessingResources": {
+      "ClusterConfig": {
+        "InstanceCount": 1,
+        "InstanceType": "ml.m5.large",
+        "VolumeSizeInGB": 30
+      }
+    },
+    "RoleArn": "arn:aws:iam::123456789012:role/mlf-sagemaker-job",
+    "StoppingCondition": {
+      "MaxRuntimeInSeconds": 3600
+    },
+    "Tags": [
+      {
+        "Key": "ml-factory:experiment",
+        "Value": "exp-abc123"
+      },
+      {
+        "Key": "ml-factory:execution",
+        "Value": "exp-abc123.scoring.deadbeef"
+      },
+      {
+        "Key": "ml-factory:stage",
+        "Value": "scoring"
+      }
+    ]
+  },
+  "pinned_image": {
+    "AppSpecification": {
+      "ContainerArguments": [
+        "--experiment-id",
+        "exp-abc123",
+        "--artifact-base",
+        "s3://mlf-test-artifacts/ml-factory/experiments/exp-abc123",
+        "--scoring-id",
+        "score-fedcba9876543210"
+      ],
+      "ContainerEntrypoint": [
+        "python",
+        "-m",
+        "jobs.scoring.main"
+      ],
+      "ImageUri": "123456789012.dkr.ecr.us-east-1.amazonaws.com/ml-factory-train@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "Environment": {
+      "ML_FACTORY_S3_SSE": "AES256",
+      "ML_FACTORY_STAGE_IMAGE_URI": "123456789012.dkr.ecr.us-east-1.amazonaws.com/ml-factory-train@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "PYTHONUNBUFFERED": "1"
+    },
+    "ProcessingJobName": "mlf-exp-abc123-deadbeef-scoring",
+    "ProcessingResources": {
+      "ClusterConfig": {
+        "InstanceCount": 1,
+        "InstanceType": "ml.m5.large",
+        "VolumeSizeInGB": 30
+      }
+    },
+    "RoleArn": "arn:aws:iam::123456789012:role/mlf-sagemaker-job",
+    "StoppingCondition": {
+      "MaxRuntimeInSeconds": 3600
+    },
+    "Tags": [
+      {
+        "Key": "ml-factory:experiment",
+        "Value": "exp-abc123"
+      },
+      {
+        "Key": "ml-factory:execution",
+        "Value": "exp-abc123.scoring.deadbeef"
+      },
+      {
+        "Key": "ml-factory:stage",
+        "Value": "scoring"
+      }
+    ]
+  }
+}

@@ -5,6 +5,7 @@ Mirrored exactly by ``architecture.md`` §7.
 """
 
 import hashlib
+import re
 from dataclasses import dataclass
 
 from ml_engine.io.uri import join_uri
@@ -554,6 +555,11 @@ class AgentLayout:
         return join_uri(self.base, "inflight", f"{idempotency_key}.json")
 
     @property
+    def team_ledger(self) -> str:
+        """The shared budget of a lead's team (written at coarse points; see ``team.py``)."""
+        return join_uri(self.base, "team_ledger.json")
+
+    @property
     def audit_prefix(self) -> str:
         """Written by ``AuditLog`` when this session's base is its artifact prefix."""
         return join_uri(self.base, "audit") + "/"
@@ -595,3 +601,152 @@ class PipelineLayout:
     def snapshot(self) -> ExperimentLayout:
         """The snapshot, laid out like an experiment so the scoring job reads it unchanged."""
         return ExperimentLayout(base=join_uri(self.base, PIPELINE_SNAPSHOT_DIR))
+
+
+# --- Triggers (pipeline-triggers design sections 3, 4, 8) ------------------------------------
+#: Root-level: ``<root>/triggers/<trigger_id>/``. Every trigger path lives here and only here.
+TRIGGER_NAMESPACE = "triggers"
+TRIGGER_RECORD_FILE = "trigger.json"
+#: Files the owner drops; the only prefix the EventBridge rule matches.
+TRIGGER_INCOMING_DIR = "incoming"
+#: One folder per scored file (``runs/<hash>/``): the copied input, the request, and every output.
+TRIGGER_RUNS_DIR = "runs"
+TRIGGER_SEEN_DIR = "seen"
+TRIGGER_FAILED_DIR = "failed"
+TRIGGER_REJECTED_DIR = "rejected"
+#: ``mlf-<trigger_id>`` names the rule and the state machine (64 characters at most). Match it with
+#: ``fullmatch`` (``$`` also accepts a trailing newline in ``re.match``).
+TRIGGER_ID_PATTERN = r"^[a-z0-9][a-z0-9-]{2,39}$"
+#: Folders and files of a trigger that an output prefix must not use as its first folder.
+_TRIGGER_RESERVED = frozenset(
+    {
+        TRIGGER_SEEN_DIR,
+        TRIGGER_FAILED_DIR,
+        TRIGGER_REJECTED_DIR,
+        TRIGGER_RUNS_DIR,
+        TRIGGER_RECORD_FILE,
+    }
+)
+#: One path segment of a prefix: ASCII letters, digits and ``._=-`` only. No space, control
+#: character, percent escape or non-ASCII character, so a key stays readable and literal.
+_SEGMENT = re.compile(r"[A-Za-z0-9._=-]+")
+_SUFFIX = re.compile(r"\.[A-Za-z0-9._-]+")
+
+
+def _check_trigger_id(trigger_id: str) -> str:
+    if not isinstance(trigger_id, str) or not re.fullmatch(TRIGGER_ID_PATTERN, trigger_id):
+        raise ValueError("trigger_id must be 3 to 40 lower-case letters, digits or '-'")
+    return trigger_id
+
+
+def trigger_incoming_filter(trigger_id: str, suffix: str | None) -> dict[str, str]:
+    """The key prefix and suffix the rule matches, relative to the root. The rule must use
+    exactly this, so ``trigger_matches_incoming`` and the deployed filter cannot differ."""
+    _check_trigger_id(trigger_id)
+    found = {"prefix": f"{TRIGGER_NAMESPACE}/{trigger_id}/{TRIGGER_INCOMING_DIR}/"}
+    if suffix:
+        found["suffix"] = suffix
+    return found
+
+
+def trigger_matches_incoming(key: str, trigger_id: str, suffix: str | None) -> bool:
+    """Whether an object key (relative to the root) would start the trigger's machine."""
+    rule = trigger_incoming_filter(trigger_id, suffix)
+    return key.startswith(rule["prefix"]) and key.endswith(rule.get("suffix", ""))
+
+
+def _clean_segments(prefix: str) -> list[str] | None:
+    """The segments of a relative key prefix, or ``None`` when it is not a plain relative path."""
+    if not prefix or "\\" in prefix or "://" in prefix or prefix.startswith("/"):
+        return None
+    segments = prefix.split("/")
+    if segments[-1] == "":
+        segments = segments[:-1]
+    if not segments or any(s in {".", ".."} or not _SEGMENT.fullmatch(s) for s in segments):
+        return None
+    return segments
+
+
+def trigger_prefix_problems(
+    trigger_id: str, input_prefix: str, output_prefix: str, suffix: str | None = None
+) -> list[str]:
+    """Why these prefixes are not allowed for a trigger. Empty means they are.
+
+    Both sit under ``triggers/<trigger_id>/``. The input is the ``incoming/`` folder (or below
+    it). The output is never inside ``incoming/`` and never contains it, so an output object can
+    never match the rule's filter and start a loop.
+    """
+    try:
+        _check_trigger_id(trigger_id)
+    except ValueError as error:
+        return [str(error)]
+    base = [TRIGGER_NAMESPACE, trigger_id]
+    incoming = [*base, TRIGGER_INCOMING_DIR]
+    found: list[str] = []
+    source = _clean_segments(input_prefix)
+    target = _clean_segments(output_prefix)
+    if source is None:
+        found.append("input_prefix must be a plain relative folder under the trigger")
+    elif source[: len(incoming)] != incoming:
+        found.append(f"input_prefix must sit under {'/'.join(incoming)}/")
+    if target is None:
+        found.append("output_prefix must be a plain relative folder under the trigger")
+    elif target[: len(base)] != base or len(target) == len(base):
+        found.append(f"output_prefix must sit under {'/'.join(base)}/")
+    elif target[: len(incoming)] == incoming or incoming[: len(target)] == target:
+        found.append("output_prefix must not be inside incoming/ or contain it")
+    elif target[len(base)] in _TRIGGER_RESERVED:
+        found.append("output_prefix must not use a folder or file the trigger keeps for itself")
+    if suffix is not None and not _SUFFIX.fullmatch(suffix):
+        found.append("suffix must look like .csv")
+    return found
+
+
+@dataclass(frozen=True, slots=True)
+class TriggerLayout:
+    """Resolves every location of one trigger and of the runs it starts."""
+
+    base: str
+
+    @classmethod
+    def for_trigger(cls, root: str, trigger_id: str) -> "TriggerLayout":
+        return cls(base=join_uri(root, TRIGGER_NAMESPACE, _check_trigger_id(trigger_id)))
+
+    @staticmethod
+    def namespace_prefix(root: str) -> str:
+        """Where every trigger lives. Listed to enumerate triggers."""
+        return join_uri(root, TRIGGER_NAMESPACE) + "/"
+
+    @property
+    def record(self) -> str:
+        return join_uri(self.base, TRIGGER_RECORD_FILE)
+
+    @property
+    def incoming_prefix(self) -> str:
+        return join_uri(self.base, TRIGGER_INCOMING_DIR) + "/"
+
+    @property
+    def runs_prefix(self) -> str:
+        return join_uri(self.base, TRIGGER_RUNS_DIR) + "/"
+
+    def run_base(self, run_hash: str) -> str:
+        """The ``--artifact-base`` of one run: the scoring job writes everything under it."""
+        return join_uri(self.base, TRIGGER_RUNS_DIR, run_hash)
+
+    def run_input(self, run_hash: str) -> str:
+        """The copy of the incoming file the job reads (copied with ``CopySourceIfMatch``)."""
+        return join_uri(self.run_base(run_hash), "input")
+
+    def run_request(self, run_hash: str) -> str:
+        """Where the scoring job reads its request: the run is its artifact base and the run hash
+        is its scoring id, so this is ``ExperimentLayout.scoring_request(run_hash)``."""
+        return ExperimentLayout(base=self.run_base(run_hash)).scoring_request(run_hash)
+
+    def seen(self, run_hash: str) -> str:
+        return join_uri(self.base, TRIGGER_SEEN_DIR, f"{run_hash}.json")
+
+    def failed(self, run_hash: str) -> str:
+        return join_uri(self.base, TRIGGER_FAILED_DIR, f"{run_hash}.json")
+
+    def rejected(self, run_hash: str) -> str:
+        return join_uri(self.base, TRIGGER_REJECTED_DIR, f"{run_hash}.json")

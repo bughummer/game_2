@@ -211,6 +211,67 @@ def build_processing_request(
     return request
 
 
+def scoring_plan(
+    settings: Settings,
+    *,
+    experiment_id: str,
+    token: str,
+    artifact_base: str,
+    scoring_id: str,
+    instance_type: str | None = None,
+    image_uri: str | None = None,
+) -> JobPlan:
+    """The scoring processing job as a plan. The one place its arguments and compute are decided.
+
+    ``start_scoring`` (manual) and a later state machine generator both build the job from this.
+    ``artifact_base`` is where the job reads its request and writes its results.
+    """
+    return JobPlan(
+        name=job_name(experiment_id, token, "scoring"),
+        kind=JobKind.PROCESSING,
+        stage="scoring",
+        compute=ComputeSpec(
+            instance_type=instance_type or settings.processing_instance_type,
+            volume_size_gb=settings.volume_size_gb,
+            max_runtime_seconds=settings.processing_max_runtime_seconds,
+        ),
+        arguments=[
+            "--experiment-id",
+            experiment_id,
+            "--artifact-base",
+            artifact_base,
+            "--scoring-id",
+            scoring_id,
+        ],
+        image_uri=image_uri,
+    )
+
+
+def build_scoring_request(
+    settings: Settings,
+    *,
+    experiment_id: str,
+    execution_id: str,
+    artifact_base: str,
+    scoring_id: str,
+    instance_type: str | None = None,
+    image_uri: str | None = None,
+) -> dict[str, Any]:
+    """The ``create_processing_job`` request of one scoring run (pure; no AWS call)."""
+    plan = scoring_plan(
+        settings,
+        experiment_id=experiment_id,
+        token=parse_execution_id(execution_id)[2],
+        artifact_base=artifact_base,
+        scoring_id=scoring_id,
+        instance_type=instance_type,
+        image_uri=image_uri,
+    )
+    return build_processing_request(
+        settings, plan, experiment_id=experiment_id, execution_id=execution_id
+    )
+
+
 def build_training_request(
     settings: Settings,
     plan: JobPlan,
@@ -391,12 +452,22 @@ class SageMakerOrchestrator:
         self, record: ExperimentRecord, scoring_id: str, *, image_uri: str | None = None
     ) -> ExecutionHandle:
         """Apply a trained model to a new file (a side workflow; no endpoint)."""
+        def planner(token: str, layout: ExperimentLayout, compute: ExperimentCompute) -> JobPlan:
+            return scoring_plan(
+                self._settings,
+                experiment_id=record.experiment_id,
+                token=token,
+                artifact_base=layout.base,
+                scoring_id=scoring_id,
+                instance_type=compute.processing_instance_type,
+            )
+
         return self._start_side_job(
             record,
             WorkflowKind.SCORING,
             "scoring",
-            ["--scoring-id", scoring_id],
             image_uri=image_uri or self.training_image(record.experiment_id),
+            planner=planner,
         )
 
     def start_validation(self, record: ExperimentRecord, validation_id: str) -> ExecutionHandle:
@@ -478,6 +549,7 @@ class SageMakerOrchestrator:
         *,
         image_uri: str | None = None,
         compute_override: ComputeSpec | None = None,
+        planner: Callable[[str, ExperimentLayout, ExperimentCompute], JobPlan] | None = None,
     ) -> ExecutionHandle:
         """One Processing job that never writes the experiment's workflow state, so neither its
         start nor its failure changes what the experiment is doing (feature review, training…).
@@ -488,11 +560,14 @@ class SageMakerOrchestrator:
         layout = ExperimentLayout(base=record.artifact_prefix)
         execution_id = new_execution_id(record.experiment_id, kind)
         token = parse_execution_id(execution_id)[2]
-        arguments = [*self._base_args(record.experiment_id, layout), *(extra_arguments or [])]
         compute = self._experiment_compute(layout, record.experiment_id)
-        plan = self._processing_plan(
-            record.experiment_id, token, stage, arguments, compute, override=compute_override
-        )
+        if planner is not None:
+            plan = planner(token, layout, compute)
+        else:
+            arguments = [*self._base_args(record.experiment_id, layout), *(extra_arguments or [])]
+            plan = self._processing_plan(
+                record.experiment_id, token, stage, arguments, compute, override=compute_override
+            )
         plans = [dataclasses.replace(plan, image_uri=image_uri)]
         execution = self._open(record.experiment_id, execution_id, kind, layout, plans)
         try:

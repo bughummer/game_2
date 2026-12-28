@@ -1,0 +1,505 @@
+{
+  "Comment": "ML Factory trigger churn-daily: score a new file with churn@v2.",
+  "StartAt": "Guard",
+  "TimeoutSeconds": 5400,
+  "States": {
+    "Guard": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "And": [
+            {
+              "Variable": "$.bucket.name",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.object.key",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.object.etag",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.object.etag",
+              "IsString": true
+            },
+            {
+              "Variable": "$.bucket.name",
+              "StringEquals": "mlf-test-artifacts"
+            },
+            {
+              "Variable": "$.object.key",
+              "StringMatches": "triggers/churn-daily/incoming/*.csv"
+            }
+          ],
+          "Next": "HasVersion"
+        }
+      ],
+      "Default": "NotForThisTrigger"
+    },
+    "NotForThisTrigger": {
+      "Type": "Fail",
+      "Error": "EventNotForThisTrigger",
+      "Cause": "The event names another bucket or a key outside the trigger's incoming/."
+    },
+    "HasVersion": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "And": [
+            {
+              "Variable": "$.object['version-id']",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.object['version-id']",
+              "IsString": true
+            }
+          ],
+          "Next": "Versioned"
+        }
+      ],
+      "Default": "Unversioned"
+    },
+    "Versioned": {
+      "Type": "Pass",
+      "Parameters": {
+        "id.$": "$.object['version-id']"
+      },
+      "ResultPath": "$.version",
+      "Next": "Prepare"
+    },
+    "Unversioned": {
+      "Type": "Pass",
+      "Result": {
+        "id": ""
+      },
+      "ResultPath": "$.version",
+      "Next": "Prepare"
+    },
+    "Prepare": {
+      "Type": "Pass",
+      "Parameters": {
+        "bucket.$": "$.bucket.name",
+        "key.$": "$.object.key",
+        "etag.$": "$.object.etag",
+        "hash.$": "States.Hash(States.Format('{}|{}|{}|{}', $.bucket.name, $.object.key, $.object.etag, $.version.id), 'MD5')"
+      },
+      "Next": "ClaimDoc"
+    },
+    "ClaimDoc": {
+      "Type": "Pass",
+      "Parameters": {
+        "hash.$": "$.hash",
+        "key.$": "$.key",
+        "etag.$": "$.etag"
+      },
+      "ResultPath": "$.claim",
+      "Next": "ClaimHead"
+    },
+    "ClaimHead": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:s3:headObject",
+      "Parameters": {
+        "Bucket": "mlf-test-artifacts",
+        "Key.$": "States.Format('triggers/churn-daily/seen/{}.json', $.hash)"
+      },
+      "ResultPath": null,
+      "Next": "AlreadySeen",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "S3.NoSuchKeyException"
+          ],
+          "Next": "ClaimPut",
+          "ResultPath": null
+        },
+        {
+          "ErrorEquals": [
+            "S3.S3Exception"
+          ],
+          "Next": "ClaimError",
+          "ResultPath": "$.error"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "FailDetail",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+    "ClaimError": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.error.Cause",
+          "StringMatches": "*Status Code: 404*",
+          "Next": "ClaimPut"
+        }
+      ],
+      "Default": "FailDetail"
+    },
+    "ClaimPut": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:s3:putObject",
+      "Parameters": {
+        "Bucket": "mlf-test-artifacts",
+        "Key.$": "States.Format('triggers/churn-daily/seen/{}.json', $.hash)",
+        "ServerSideEncryption": "AES256",
+        "Body.$": "States.JsonToString($.claim)"
+      },
+      "ResultPath": null,
+      "Next": "CheckSize",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "FailDetail",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+    "AlreadySeen": {
+      "Type": "Succeed",
+      "Comment": "Duplicate event."
+    },
+    "CheckSize": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:s3:headObject",
+      "Parameters": {
+        "Bucket": "mlf-test-artifacts",
+        "Key.$": "$.key"
+      },
+      "ResultPath": "$.head",
+      "Next": "SizeOk",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "MarkRelease",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+    "SizeOk": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.head.ContentLength",
+          "NumericGreaterThan": 524288000,
+          "Next": "RejectDetail"
+        }
+      ],
+      "Default": "CopyInput"
+    },
+    "RejectDetail": {
+      "Type": "Pass",
+      "Parameters": {
+        "reason": "file_too_large",
+        "max_file_mb": 500,
+        "size.$": "$.head.ContentLength",
+        "hash.$": "$.hash",
+        "key.$": "$.key"
+      },
+      "ResultPath": "$.reject",
+      "Next": "PutRejected"
+    },
+    "PutRejected": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:s3:putObject",
+      "Parameters": {
+        "Bucket": "mlf-test-artifacts",
+        "Key.$": "States.Format('triggers/churn-daily/rejected/{}.json', $.hash)",
+        "ServerSideEncryption": "AES256",
+        "Body.$": "States.JsonToString($.reject)"
+      },
+      "ResultPath": null,
+      "Next": "ReleaseRejected",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "MarkRelease",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+    "ReleaseRejected": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:s3:deleteObject",
+      "Parameters": {
+        "Bucket": "mlf-test-artifacts",
+        "Key.$": "States.Format('triggers/churn-daily/seen/{}.json', $.hash)"
+      },
+      "ResultPath": null,
+      "Next": "Rejected",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Rejected",
+          "ResultPath": null
+        }
+      ]
+    },
+    "Rejected": {
+      "Type": "Succeed",
+      "Comment": "File over max_file_mb."
+    },
+    "CopyInput": {
+      "Type": "Task",
+      "QueryLanguage": "JSONata",
+      "Resource": "arn:aws:states:::aws-sdk:s3:copyObject",
+      "Arguments": {
+        "Bucket": "mlf-test-artifacts",
+        "Key": "{% \"triggers/churn-daily/runs/\" & $states.input.hash & \"/input\" %}",
+        "ServerSideEncryption": "AES256",
+        "CopySource": "{% \"mlf-test-artifacts/\" & $join($map($split($states.input.key, '/'), function($part) { $encodeUrlComponent($part) }), '/') %}",
+        "CopySourceIfMatch": "{% $states.input.etag %}"
+      },
+      "Output": "{% $states.input %}",
+      "Next": "BuildRequest",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "MarkRelease",
+          "Output": "{% $merge([$states.input, {'error': $states.errorOutput}]) %}"
+        }
+      ]
+    },
+    "BuildRequest": {
+      "Type": "Pass",
+      "Parameters": {
+        "scoring_id.$": "States.Format('{}', $.hash)",
+        "experiment_id": "trigger-churn-daily",
+        "model_name": "xgboost",
+        "dataset_uri.$": "States.Format('s3://mlf-test-artifacts/triggers/churn-daily/runs/{}/input', $.hash)",
+        "file_format": "csv",
+        "passthrough_columns": [
+          "customer_id"
+        ],
+        "requested_by": "trigger:churn-daily",
+        "model_base": "s3://mlf-test-artifacts/pipelines/owner/churn/v2/snapshot",
+        "pipeline": "churn@v2",
+        "source_uri.$": "States.Format('s3://{}/{}', $.bucket, $.key)",
+        "requested_at.$": "$$.State.EnteredTime"
+      },
+      "ResultPath": "$.request",
+      "Next": "PutRequest"
+    },
+    "PutRequest": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:s3:putObject",
+      "Parameters": {
+        "Bucket": "mlf-test-artifacts",
+        "Key.$": "States.Format('triggers/churn-daily/runs/{}/scoring/{}/request.json', $.hash, $.hash)",
+        "ServerSideEncryption": "AES256",
+        "Body.$": "States.JsonToString($.request)"
+      },
+      "ResultPath": null,
+      "Next": "Score",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "MarkRelease",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+    "Score": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sagemaker:createProcessingJob.sync",
+      "Parameters": {
+        "ProcessingJobName.$": "States.Format('mlf-trigger-{}', $.hash)",
+        "RoleArn": "arn:aws:iam::123456789012:role/mlf-sagemaker-job",
+        "AppSpecification": {
+          "ImageUri": "123456789012.dkr.ecr.us-east-1.amazonaws.com/ml-factory-train@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "ContainerEntrypoint": [
+            "python",
+            "-m",
+            "jobs.scoring.main"
+          ],
+          "ContainerArguments.$": "States.Array('--experiment-id', 'trigger-churn-daily', '--artifact-base', States.Format('s3://mlf-test-artifacts/triggers/churn-daily/runs/{}', $.hash), '--scoring-id', States.Format('{}', $.hash))"
+        },
+        "ProcessingResources": {
+          "ClusterConfig": {
+            "InstanceCount": 1,
+            "InstanceType": "ml.m5.large",
+            "VolumeSizeInGB": 30
+          }
+        },
+        "StoppingCondition": {
+          "MaxRuntimeInSeconds": 3600
+        },
+        "Environment": {
+          "ML_FACTORY_S3_SSE": "AES256",
+          "PYTHONUNBUFFERED": "1",
+          "ML_FACTORY_STAGE_IMAGE_URI": "123456789012.dkr.ecr.us-east-1.amazonaws.com/ml-factory-train@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "Tags": [
+          {
+            "Key": "ml-factory:experiment",
+            "Value": "trigger-churn-daily"
+          },
+          {
+            "Key": "ml-factory:execution",
+            "Value.$": "States.Format('trigger-churn-daily.scoring.{}', $.hash)"
+          },
+          {
+            "Key": "ml-factory:stage",
+            "Value": "scoring"
+          },
+          {
+            "Key": "ml-factory:trigger",
+            "Value": "churn-daily"
+          },
+          {
+            "Key": "ml-factory:pipeline",
+            "Value": "churn@v2"
+          }
+        ]
+      },
+      "ResultPath": null,
+      "TimeoutSeconds": 3900,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "SageMaker.ThrottlingException",
+            "SageMaker.ResourceLimitExceededException"
+          ],
+          "IntervalSeconds": 20,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "SageMaker.ResourceInUseException"
+          ],
+          "Next": "AlreadySeen",
+          "ResultPath": null
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "FailDetail",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "Done"
+    },
+    "Done": {
+      "Type": "Succeed"
+    },
+    "MarkRelease": {
+      "Type": "Pass",
+      "Result": true,
+      "ResultPath": "$.release",
+      "Next": "FailDetail"
+    },
+    "FailDetail": {
+      "Type": "Pass",
+      "Parameters": {
+        "trigger_id": "churn-daily",
+        "hash.$": "$.hash",
+        "key.$": "$.key",
+        "error.$": "$.error"
+      },
+      "ResultPath": "$.fail",
+      "Next": "WriteFailed"
+    },
+    "WriteFailed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:s3:putObject",
+      "Parameters": {
+        "Bucket": "mlf-test-artifacts",
+        "Key.$": "States.Format('triggers/churn-daily/failed/{}.json', $.hash)",
+        "ServerSideEncryption": "AES256",
+        "Body.$": "States.JsonToString($.fail)"
+      },
+      "ResultPath": null,
+      "Next": "AfterFailed",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "AfterFailed",
+          "ResultPath": null
+        }
+      ]
+    },
+    "AfterFailed": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.release",
+          "IsPresent": true,
+          "Next": "ReleaseClaim"
+        }
+      ],
+      "Default": "EmitFailed"
+    },
+    "ReleaseClaim": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:s3:deleteObject",
+      "Parameters": {
+        "Bucket": "mlf-test-artifacts",
+        "Key.$": "States.Format('triggers/churn-daily/seen/{}.json', $.hash)"
+      },
+      "ResultPath": null,
+      "Next": "EmitFailed",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "EmitFailed",
+          "ResultPath": null
+        }
+      ]
+    },
+    "EmitFailed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::events:putEvents",
+      "Parameters": {
+        "Entries": [
+          {
+            "Source": "mlf.trigger",
+            "DetailType": "ScoringFailed",
+            "Detail.$": "$.fail"
+          }
+        ]
+      },
+      "ResultPath": null,
+      "Next": "ScoringFailed",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "ScoringFailed",
+          "ResultPath": null
+        }
+      ]
+    },
+    "ScoringFailed": {
+      "Type": "Fail",
+      "Error": "ScoringFailed",
+      "Cause": "The scoring run failed; see failed/<hash>.json under the trigger."
+    }
+  }
+}
