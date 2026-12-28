@@ -228,3 +228,17 @@ td.num, th.num { font-family: var(--mono); text-align: right; font-variant-numer
   .rail { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--line); }
   .surface { padding: 24px 18px 64px; }
 }
+
+/* --- open-experiment bar: id, status, Stop jobs, Delete ---------------------------------- */
+.exp-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 14px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+.exp-bar .spacer { flex: 1; }
+.exp-bar button.danger { color: var(--danger); border-color: var(--danger); }

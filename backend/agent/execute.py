@@ -98,6 +98,8 @@ class ToolExecutor:
         services: Any,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
+        #: The ``TeamService``, set by the wiring when teams are on.
+        self.team: Any = None
         self._inputs = inputs
         self._services = services
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -132,6 +134,7 @@ class ToolExecutor:
             services=self._services,
             clock=self._clock,
             inputs=self._inputs,
+            team=self.team,
         )
         try:
             output = spec.handler(ctx, model)

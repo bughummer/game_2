@@ -49,6 +49,7 @@
     "POST /experiments/{experiment_id}/leakage-investigation/decide",
     "POST /experiments/{experiment_id}/leakage-investigation/post-training",
     "POST /experiments/{experiment_id}/reports",
+    "POST /experiments/{experiment_id}/stop",
     "POST /experiments/{experiment_id}/training",
     "POST /experiments/{experiment_id}/training/rerun",
     "POST /experiments/{experiment_id}/training/stop",

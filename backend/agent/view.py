@@ -17,6 +17,7 @@ from ml_engine.contracts.agent import (
     ApprovalRequest,
     ApprovalStatus,
     AwaitedJob,
+    CallState,
     FinalAnswer,
     Mode,
     Session,
@@ -24,6 +25,7 @@ from ml_engine.contracts.agent import (
     SessionFailure,
     SessionLimits,
     SessionStatus,
+    ToolClass,
     TranscriptEntry,
 )
 
@@ -37,6 +39,13 @@ _URI_KEYS = frozenset(
     {"uri", "url", "s3_uri", "presigned_url", "signed_url", "upload_url", "download_url"}
 )
 _PENDING = (ApprovalStatus.PENDING, ApprovalStatus.EDIT_PROPOSED)
+#: A paid call that was started (its estimate was charged to the team).
+_RAN = (
+    CallState.EXECUTING,
+    CallState.SUCCEEDED,
+    CallState.FAILED,
+    CallState.UNKNOWN_OUTCOME,
+)
 
 
 def _scrub_text(text: str) -> str:
@@ -90,6 +99,64 @@ class ApprovalView(BaseModel):
     review: dict[str, Any] | None = None
 
 
+class LaneView(BaseModel):
+    """One team member as the page shows it (slice 5 draws it; the data is built here)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: str
+    role: str
+    label: str
+    model_id: str
+    status: SessionStatus
+    stage: str
+    turns: int
+    pending_approvals: list[ApprovalView] = Field(default_factory=list)
+    last_seq: int
+    report_summary: str | None = None
+    #: Engine estimate of this member's own paid steps (never the model's number).
+    spend_usd: float = 0.0
+
+
+class ReviewView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    state: str
+    same_model: bool
+    verdicts: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class CriticView(BaseModel):
+    """The critic panel (advisory). Rows come from the stored critique; numbers are marked."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    state: str
+    same_model: bool
+    items: list[dict[str, Any]] = Field(default_factory=list)
+    strongest_objection: str = ""
+    would_change_pick: str = ""
+    objection_unverified_numbers: list[str] = Field(default_factory=list)
+
+
+class TeamView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lanes: list[LaneView]
+    review: ReviewView
+    #: Additive: the critic panel; ``state`` is ``none`` until a critic was started.
+    critic: CriticView | None = None
+    #: Additive: the plan critic (may hold the worker card); ``state`` is ``none`` before it ran.
+    plan_critic: CriticView | None = None
+    #: The whole team's estimated spend and its cap (one shared ledger).
+    spend_usd: float = 0.0
+    limit_usd: float = 0.0
+    #: The team stopped working and the lead waits for the user: the page offers Continue.
+    wake_pending: bool = False
+    #: True only when the lead and every member are finished (completed, failed or cancelled).
+    finished: bool = False
+
+
 class SessionView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -118,6 +185,10 @@ class SessionView(BaseModel):
     last_activity_at: str
     #: What the session is doing now and how far the workflow has come (``activity.py``).
     activity: ActivityView | None = None
+    #: Steer entry seq -> the model turn that read it. A steer missing here is still queued.
+    steers_taken: dict[int, int] = Field(default_factory=dict)
+    #: Only for a lead with a team: its members and the review (additive).
+    team: TeamView | None = None
 
 
 def _approval_view(a: ApprovalRequest) -> ApprovalView:
@@ -200,6 +271,105 @@ def build_view(session: Session, after_seq: int = 0) -> SessionView:
         created_at=session.created_at.isoformat(),
         last_activity_at=session.last_activity_at.isoformat(),
         activity=_scrubbed_activity(session),
+        steers_taken={
+            e.seq: int(e.data["taken_turn"])
+            for e in session.transcript
+            if e.kind == "user_message" and isinstance(e.data.get("taken_turn"), int)
+        },
+    )
+
+
+def build_team_view(
+    lead: Session, members: list[Session], *, spend_usd: float | None = None
+) -> TeamView | None:
+    """The lanes of a lead's team. Pure: the members are read by the caller."""
+    info = lead.team
+    if info is None or info.role != "lead":
+        return None
+    lanes: list[LaneView] = []
+    for member in [lead, *members]:
+        team = member.team
+        report = team.report if team is not None else None
+        lanes.append(
+            LaneView(
+                agent_id=member.session_id,
+                role=team.role if team is not None else "lead",
+                label=_scrub_text(team.label) if team is not None else "Lead",
+                model_id=team.model_id if team is not None else (member.model_id or ""),
+                status=member.status,
+                stage=_scrub_text(build_activity(member).phase),
+                turns=member.counters.converse_turns,
+                pending_approvals=[
+                    _approval_view(a) for a in member.approvals if a.status in _PENDING
+                ],
+                last_seq=member.next_seq - 1,
+                report_summary=_scrub_text(report.summary) if report is not None else None,
+                spend_usd=round(
+                    sum(
+                        r.estimate_usd or 0.0
+                        for r in member.tool_calls
+                        if r.tool_class is ToolClass.COSTLY and r.state in _RAN
+                    ),
+                    4,
+                ),
+            )
+        )
+    done = (SessionStatus.COMPLETED, SessionStatus.FAILED, SessionStatus.CANCELLED)
+    labels = {m.session_id: m.team.label for m in members if m.team is not None}
+    claims = {
+        (m.session_id, c.claim_id): c
+        for m in members
+        if m.team is not None and m.team.report is not None
+        for c in m.team.report.claims
+    }
+    verdicts = [
+        {
+            **v.model_dump(mode="json"),
+            "label": _scrub_text(labels.get(v.worker_id, "")),
+            "text": _scrub_text(c.text) if (c := claims.get((v.worker_id, v.claim_id))) else "",
+            # Numbers in the claim that no engine result of the worker contains (checked by code).
+            "unverified_numbers": list(c.unverified_numbers) if c else [],
+        }
+        for v in info.verdicts
+    ]
+    return TeamView(
+        spend_usd=(
+            spend_usd
+            if spend_usd is not None
+            else max(m.counters.estimated_spend_usd for m in [lead, *members])
+        ),
+        limit_usd=lead.limits.max_estimated_spend_usd,
+        wake_pending=info.wake_pending and lead.status is SessionStatus.WAITING_FOR_USER,
+        finished=all(m.status in done for m in [lead, *members]),
+        lanes=lanes,
+        review=ReviewView(
+            state=info.review_state,
+            same_model=info.same_model,
+            verdicts=verdicts,
+        ),
+        critic=_critic_view(info),
+        plan_critic=_critic_view(info, plan=True),
+    )
+
+
+def _critic_view(info: Any, *, plan: bool = False) -> CriticView:
+    c = info.plan_critique if plan else info.critique
+    return CriticView(
+        state=info.plan_critic_state if plan else info.critic_state,
+        same_model=info.plan_critic_same_model if plan else info.critic_same_model,
+        items=[
+            {
+                "item": i.item,
+                "verdict": i.verdict,
+                "note": _scrub_text(i.note),
+                "evidence_call_id": i.evidence_call_id,
+                "unverified_numbers": list(i.unverified_numbers),
+            }
+            for i in (c.items if c else [])
+        ],
+        strongest_objection=_scrub_text(c.strongest_objection) if c else "",
+        would_change_pick=c.would_change_pick if c else "",
+        objection_unverified_numbers=list(c.objection_unverified_numbers) if c else [],
     )
 
 

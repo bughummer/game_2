@@ -55,6 +55,9 @@ def gate(inp: GateInput) -> GateDecision:
     # 2. Read tools execute in both modes (Req 4.4).
     if tool_class == ToolClass.READ:
         return GateDecision(GateAction.EXECUTE, "read")
+    # 2b. Starting team members always needs a card, in every mode.
+    if flags.team_start:
+        return _approval("team_start")
     # 3. Free-form runs need approval in every mode.
     if flags.always_approve:
         return _approval("script_run")

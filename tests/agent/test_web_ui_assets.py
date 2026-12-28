@@ -16,7 +16,9 @@ UI = Path(__file__).resolve().parents[2] / "backend" / "api" / "ui"
 JS = UI / "assistant.js"
 CSS = UI / "assistant.css"
 
-_HTML_SINKS = re.compile(r"\.(innerHTML|outerHTML)\s*\+?=|insertAdjacentHTML|document\.write|\bhtml\s*:")
+_HTML_SINKS = re.compile(
+    r"\.(innerHTML|outerHTML)\s*\+?=|insertAdjacentHTML|document\.write|\bhtml\s*:"
+)
 _AGENT_PATH = re.compile(r"[`\"'](/agent/[^`\"'\s]*)")
 _JS_PLACEHOLDER = re.compile(r"\$\{[^}]*\}")
 _ROUTE_PLACEHOLDER = re.compile(r"\{[^}]*\}")
@@ -54,3 +56,32 @@ def test_index_loads_assistant_assets_after_the_base_assets():
     html = (UI / "index.html").read_text(encoding="utf-8")
     assert html.index("/ui/styles.css") < html.index("/ui/assistant.css")
     assert html.index("/ui/app.js") < html.index("/ui/assistant.js")
+
+
+def test_team_lanes_use_only_text_nodes_and_the_team_routes():
+    js = JS.read_text(encoding="utf-8")
+    # The lane strip, the per-lane transcript read, a member's card decided through the lead,
+    # the review panel and the Continue button are all in the page.
+    for needle in (
+        "as-lanes",
+        "?agent=${encodeURIComponent(lane)}",
+        "agent_id: agent",
+        "body.agent_id = a._agent",
+        "Independent review",
+        "Waiting for you: the workers finished.",
+        "teamDone",
+    ):
+        assert needle in js, needle
+    assert not _HTML_SINKS.findall(js)
+    # A team counts as finished only when the lead and every member are.
+    assert "(!v.team || v.team.finished)" in js
+
+
+def test_page_marks_unverified_claim_numbers_failed_reviews_and_204():
+    js = JS.read_text(encoding="utf-8")
+    for needle in (
+        "unverified:",
+        "The review did not finish",
+        "es.readyState === EventSource.CLOSED",
+    ):
+        assert needle in js, needle

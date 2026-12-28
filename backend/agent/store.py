@@ -8,6 +8,7 @@ A store that reports no ETag (``ObjectMetadata.etag is None``) gets no conflict 
 This matches the design's "cross-replica safety is best effort" note.
 """
 
+import contextlib
 import hashlib
 import json
 import re
@@ -145,6 +146,8 @@ class SessionStore:
         self._clock = clock
         self._locks: dict[str, threading.RLock] = {}
         self._locks_guard = threading.Lock()
+        #: Called with the saved session after each transaction (live events). Never raises.
+        self.on_commit: Callable[[Session], None] | None = None
 
     # --- helpers ----------------------------------------------------------------------
     def _layout(self, session_id: str) -> AgentLayout:
@@ -241,6 +244,7 @@ class SessionStore:
             experiment_ids=list(session.experiment_ids),
             last_activity_at=session.last_activity_at,
             created_at=session.created_at,
+            team_role=session.team.role if session.team is not None else None,
         )
         index_uri = AgentLayout.owner_index_object(self._root, session.owner, session.session_id)
         index_data = summary.model_dump_json(indent=2).encode("utf-8")
@@ -275,6 +279,9 @@ class SessionStore:
             loaded = self.load(session_id)
             yield loaded.session
             self.save(loaded)
+            if self.on_commit is not None:
+                with contextlib.suppress(Exception):  # a preview hook must never fail a save
+                    self.on_commit(loaded.session)
 
     # --- tool results -------------------------------------------------------------------
     def put_result(self, session_id: str, call_id: str, full: dict) -> ResultRef:
@@ -305,6 +312,27 @@ class SessionStore:
                 continue
             return uri
         raise SessionPersistError(session_id)
+
+    def put_team_ledger(self, lead_id: str, data: dict) -> None:
+        """Write the team's shared budget (coarse points only). Raises ``SessionPersistError``."""
+        uri = self._layout(lead_id).team_ledger
+        payload = json.dumps(data, sort_keys=True, default=str).encode("utf-8")
+        for _ in range(self._attempts):
+            try:
+                self._store.write_bytes(uri, payload)
+            except Exception:
+                continue
+            return
+        raise SessionPersistError(lead_id)
+
+    def get_team_ledger(self, lead_id: str) -> dict | None:
+        """The stored team ledger, or ``None`` when none was written or it is unreadable."""
+        uri = self._layout(lead_id).team_ledger
+        try:
+            data = json.loads(self._store.read_bytes(uri))
+        except (ObjectNotFoundError, FileNotFoundError, ValueError, UnicodeDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
 
     def get_inflight(self, session_id: str, idempotency_key: str) -> dict | None:
         """The in-flight marker written by ``put_inflight``; ``None`` when there is none.

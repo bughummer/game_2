@@ -24,6 +24,7 @@ def routes() -> list[tuple[str, str, Callable[[AppContainer], Callable]]]:
         ("GET", "/experiments", _list),
         ("GET", "/experiments/{experiment_id}", _get),
         ("DELETE", "/experiments/{experiment_id}", _delete),
+        ("POST", "/experiments/{experiment_id}/stop", _stop),
         ("POST", "/experiments/{experiment_id}/business-context", _set_business_context),
         ("GET", "/experiments/{experiment_id}/business-context", _get_business_context),
     ]
@@ -90,6 +91,22 @@ def _delete(container: AppContainer) -> Callable:
                 "stopped_executions": stopped,
             }
         )
+
+    return handler
+
+
+def _stop(container: AppContainer) -> Callable:
+    """Stop every running SageMaker job of the experiment (EDA, training, side jobs)."""
+
+    async def handler(request: Request) -> JSONResponse:
+        experiment_id = request.path_params["experiment_id"]
+        who = principal(container, request)
+        require_owner(container, who, experiment_id)
+        stopped = container.experiments.stop_all(experiment_id)
+        audit_mutation(
+            container, experiment_id, "stop_experiment", who.user, stopped=str(len(stopped))
+        )
+        return json_ok({"experiment_id": experiment_id, "stopped_executions": stopped})
 
     return handler
 

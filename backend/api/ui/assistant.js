@@ -25,7 +25,14 @@
     revision: "Revision",
     assumptions: "Assumptions",
     file_id: "File id",
+    critic_model_id: "Critic model",
+    reviewer_model_id: "Reviewer model",
+    same_model: "Same model family as an author",
   };
+  // A message sent in these states is a steer: stored now, read by the agent at its next step.
+  const STEERABLE = new Set(["running", "waiting_for_approval", "waiting_for_job"]);
+  // Committed entries that replace the live (draft) preview of the model call that wrote them.
+  const LIVE_REPLACED_BY = new Set(["assistant_text", "tool_call", "error", "final_answer"]);
   const MAX_BATCH = 10;
   const MAX_FILES = 100;
 
@@ -49,6 +56,16 @@
     failedAction: null,
     N: null,
     railBtn: null,
+    es: null, // EventSource of the open session, or null when polling only
+    liveAt: 0, // when the stream last delivered a message
+    soon: null, // debounce timer for "a commit happened, read it now"
+    steerChips: new Map(), // steer entry seq -> state label node
+    sendBtn: null,
+    lane: null, // the member whose transcript is shown (a session id); null is the lead
+    laneSeq: 0,
+    laneSeen: new Set(),
+    drafts: new Map(), // lane key ("lead" or a member id) -> draft preview state
+    draftChips: new Map(), // lane key -> the one-line draft hint on that lane's card
   };
 
   // --- helpers ---------------------------------------------------------------------------
@@ -66,6 +83,9 @@
   };
   const fileKey = (name, sha) => `${name}\0${String(sha).toLowerCase()}`;
   const alive = () => Boolean(S.root && S.root.isConnected && S.sid);
+  // A team is finished only when the lead and every member are; a plain session when it is.
+  const teamDone = (v) => Boolean(v) && TERMINAL.has(v.status) && (!v.team || v.team.finished);
+  const DOT = { running: "run", waiting_for_approval: "wait", waiting_for_job: "wait", waiting_for_user: "wait", completed: "ok", failed: "fail", cancelled: "fail" };
 
   async function attempt(fn) {
     try {
@@ -179,7 +199,9 @@
   // --- session panel ---------------------------------------------------------------------
   function openSession(sid, initial) {
     stopPolling();
+    closeStream();
     Object.assign(S, {
+      steerChips: new Map(),
       sid,
       view: null,
       lastSeq: 0,
@@ -192,6 +214,11 @@
       missing: null,
       uploadNote: "",
       failedAction: null,
+      lane: null,
+      laneSeq: 0,
+      laneSeen: new Set(),
+      drafts: new Map(),
+      draftChips: new Map(),
     });
     buildLayout();
     if (initial) {
@@ -200,6 +227,7 @@
     } else {
       poll();
     }
+    openStream();
   }
 
   function buildLayout() {
@@ -210,6 +238,13 @@
       limit: el("div", { class: "panel as-attention", hidden: "true" }),
       approvals: el("div", { class: "panel as-attention", hidden: "true" }),
       transcript: el("div", { class: "as-transcript", "aria-live": "polite" }),
+      laneTranscript: el("div", { class: "as-transcript", "aria-live": "polite", hidden: "true" }),
+      laneNote: el("p", { class: "hint", hidden: "true" }),
+      wake: el("div", { class: "panel as-attention", hidden: "true" }),
+      lanes: el("div", { class: "panel", hidden: "true" }),
+      review: el("div", { class: "panel", hidden: "true" }),
+      critic: el("div", { class: "panel", hidden: "true" }),
+      planCritic: el("div", { class: "panel", hidden: "true" }),
       answer: el("div", { class: "panel", hidden: "true" }),
       files: el("div", {}),
       audit: el("div", {}),
@@ -230,15 +265,22 @@
     S.root.replaceChildren(
       el("div", { class: "row as-back" }, el("button", { class: "ghost", onclick: () => renderSessions() }, "← All sessions")),
       el("div", { class: "panel" }, N.head, N.cancel),
+      N.wake,
+      N.lanes,
       N.mode,
       N.limit,
       N.approvals,
+      N.review,
+      N.critic,
+      N.planCritic,
       el(
         "div",
         { class: "panel" },
         el("h3", {}, "Transcript"),
+        N.laneNote,
         N.transcript,
-        el("div", { class: "as-composer" }, text, el("div", { class: "row" }, el("span", { class: "hint" }, "Ctrl+Enter to send"), el("div", { class: "spacer" }), el("button", { class: "primary", onclick: send }, "Send")))
+        N.laneTranscript,
+        el("div", { class: "as-composer" }, text, el("div", { class: "row" }, el("span", { class: "hint" }, "Ctrl+Enter to send"), el("div", { class: "spacer" }), (S.sendBtn = el("button", { class: "primary", onclick: send }, "Send"))))
       ),
       N.answer,
       el("div", { class: "panel" }, el("h3", {}, "Local files"), filePicker(), N.files),
@@ -260,8 +302,10 @@
 
   function schedule() {
     if (!alive() || S.timer) return;
-    if (S.view && TERMINAL.has(S.view.status)) return; // nothing changes without a user action
-    const secs = Number(S.config && S.config.web_poll_seconds) > 0 ? Number(S.config.web_poll_seconds) : 1;
+    if (teamDone(S.view)) return; // nothing changes without a user action
+    let secs = Number(S.config && S.config.web_poll_seconds) > 0 ? Number(S.config.web_poll_seconds) : 1;
+    // While the stream delivers, the poll is only a safety net; silence brings the normal pace back.
+    if (S.es && Date.now() - S.liveAt < 20000) secs = Math.max(secs, 5);
     S.timer = setTimeout(poll, secs * 1000);
   }
 
@@ -278,10 +322,196 @@
       const v = await api.get(`/agent/sessions/${sid}?after_seq=${S.lastSeq}`);
       if (sid !== S.sid || !alive()) return;
       apply(v);
+      if (S.lane) await pollLane(sid, S.lane);
     } catch (err) {
       toast(err.message, true);
     }
     schedule();
+  }
+
+  // The selected member's transcript, read through the lead (the server checks lead and owner).
+  async function pollLane(sid, lane) {
+    const v = await api.get(`/agent/sessions/${sid}?agent=${encodeURIComponent(lane)}&after_seq=${S.laneSeq}`);
+    if (sid !== S.sid || lane !== S.lane || !alive()) return;
+    const box = S.N.laneTranscript;
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    for (const e of v.transcript || []) {
+      if (S.laneSeen.has(e.seq)) continue;
+      S.laneSeen.add(e.seq);
+      if (LIVE_REPLACED_BY.has(e.kind)) clearLive(lane);
+      appendEntry(box, entryNode(e), lane);
+    }
+    S.laneSeq = Math.max(S.laneSeq, v.last_seq || 0);
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  function selectLane(id) {
+    if ((id || null) === S.lane) return;
+    const old = S.lane;
+    S.lane = id || null;
+    S.laneSeq = 0;
+    S.laneSeen = new Set();
+    S.N.laneTranscript.replaceChildren();
+    if (old) clearLive(old); // the node was in the box that was just emptied
+    S.N.transcript.hidden = Boolean(S.lane);
+    S.N.laneTranscript.hidden = !S.lane;
+    if (S.view) renderTeam(S.view);
+    paintDraft(S.lane || "lead");
+    stopPolling();
+    poll();
+  }
+
+  // --- live stream (SSE) ----------------------------------------------------------------
+  // The stream only previews. Its text is a draft: the committed entry (read by the poll)
+  // replaces it, and numbers shown as final come from that entry, never from the draft.
+  function closeStream() {
+    if (S.es) S.es.close();
+    S.es = null;
+    clearTimeout(S.soon);
+    S.soon = null;
+    for (const key of [...S.drafts.keys()]) clearLive(key);
+  }
+
+  function openStream() {
+    if (!alive() || !S.config || !S.config.stream || typeof EventSource === "undefined") return;
+    if (teamDone(S.view)) return;
+    const sid = S.sid;
+    const path = `/agent/sessions/${sid}/events?after_live=0`;
+    const es = new EventSource(`/api${path}`);
+    S.es = es;
+    es.onmessage = (m) => {
+      if (sid !== S.sid || !alive()) {
+        es.close();
+        return;
+      }
+      S.liveAt = Date.now();
+      let ev = null;
+      try {
+        ev = JSON.parse(m.data);
+      } catch (err) {
+        return;
+      }
+      onLive(ev);
+    };
+    // The browser reconnects by itself; meanwhile the poll runs at its normal pace.
+    // A 204 (nothing to stream) or a refusal closes it for good: no reconnect loop, the poll goes on.
+    es.onerror = () => {
+      if (sid !== S.sid || !alive()) es.close();
+      else if (es.readyState === EventSource.CLOSED && S.es === es) S.es = null;
+    };
+  }
+
+  // Draft previews are kept per lane: the key is "lead" or a member's session id. The text is
+  // the model's words before the engine has grounded any number; the committed entry replaces it.
+  const laneKey = (agent) => (agent && agent !== "lead" ? agent : "lead");
+  const boxFor = (key) => (key === "lead" ? (S.lane ? null : S.N.transcript) : key === S.lane ? S.N.laneTranscript : null);
+  const laneLabel = (key) => {
+    const lane = S.view && S.view.team && S.view.team.lanes.find((l) => l.agent_id === key);
+    return lane ? lane.label : "Member";
+  };
+
+  function draft(key) {
+    let d = S.drafts.get(key);
+    if (!d) {
+      d = { parts: [], turn: null, node: null, body: null };
+      S.drafts.set(key, d);
+    }
+    return d;
+  }
+
+  function paintDraft(key) {
+    const d = S.drafts.get(key);
+    const chip = S.draftChips.get(key);
+    if (chip) {
+      const last = d ? [...d.parts].reverse().find((p) => p.text) : null;
+      chip.textContent = last ? `… ${last.text.slice(-80)}` : "";
+    }
+    if (!d) return;
+    const box = boxFor(key);
+    if (!box) return;
+    if (!d.node || d.node.parentNode !== box) {
+      d.body = el("div", { class: "as-text" });
+      d.node = el(
+        "div",
+        { class: "as-entry assistant as-live" },
+        el("span", { class: "as-seq" }, "…"),
+        el("div", { class: "as-body" }, el("div", { class: "as-who" }, key === "lead" ? "Assistant (draft)" : `${laneLabel(key)} (draft)`), d.body)
+      );
+      box.append(d.node);
+    }
+    d.body.replaceChildren(...d.parts.map((p) => (p.tool ? el("div", { class: "hint" }, `▶ ${toolText(p.tool)}`) : document.createTextNode(p.text))));
+  }
+
+  function clearLive(key = "lead") {
+    const d = S.drafts.get(key);
+    if (d && d.node && d.node.parentNode) d.node.remove();
+    S.drafts.delete(key);
+    const chip = S.draftChips.get(key);
+    if (chip) chip.textContent = "";
+  }
+
+  function appendEntry(box, node, key = "lead") {
+    const d = S.drafts.get(key);
+    if (d && d.node && d.node.parentNode === box) box.insertBefore(node, d.node);
+    else box.append(node);
+  }
+
+  function onLive(ev) {
+    if (!ev || typeof ev.type !== "string") return;
+    const key = laneKey(ev.agent);
+    const box = boxFor(key);
+    const atBottom = box ? box.scrollHeight - box.scrollTop - box.clientHeight < 40 : false;
+    if (ev.type === "text_delta" || ev.type === "tool_start") {
+      let d = draft(key);
+      if (d.turn !== null && d.turn !== ev.turn) {
+        clearLive(key);
+        d = draft(key);
+      }
+      d.turn = ev.turn;
+      if (ev.type === "text_delta" && typeof ev.text === "string") {
+        const last = d.parts[d.parts.length - 1];
+        if (last && last.text !== undefined) last.text += ev.text;
+        else d.parts.push({ text: ev.text });
+      } else if (ev.type === "tool_start") {
+        d.parts.push({ tool: ev.tool });
+      }
+      paintDraft(key);
+    } else if (ev.type === "discard") {
+      clearLive(key);
+    } else if (ev.type === "commit") {
+      readSoon();
+      if (key === "lead" && TERMINAL.has(ev.status)) closeStreamSoon();
+    }
+    if (box && atBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  // A commit means the durable session advanced: read it with the normal GET, once per burst.
+  function readSoon() {
+    if (S.soon) return;
+    S.soon = setTimeout(() => {
+      S.soon = null;
+      stopPolling();
+      poll();
+    }, 150);
+  }
+
+  function closeStreamSoon() {
+    const es = S.es;
+    setTimeout(() => {
+      // A member may still be working after the lead's last commit: then the stream stays open.
+      if (S.es === es && (!S.view || !S.view.team || S.view.team.finished)) {
+        es.close();
+        S.es = null;
+      }
+    }, 1000);
+  }
+
+  function steerState(seq, data) {
+    const map = (S.view && S.view.steers_taken) || {};
+    const taken = typeof map[seq] === "number" ? map[seq] : data.taken_turn;
+    if (typeof taken === "number") return `read at step ${taken}`;
+    const waiting = S.view && (S.view.status === "waiting_for_approval" || S.view.status === "waiting_for_job");
+    return waiting ? "queued: read at the agent's next step, after you act or the job ends" : "queued";
   }
 
   function apply(v) {
@@ -292,11 +522,15 @@
       if (S.seen.has(e.seq)) continue;
       S.seen.add(e.seq);
       S.entries.push(e);
-      box.append(entryNode(e));
+      if (LIVE_REPLACED_BY.has(e.kind)) clearLive("lead");
+      appendEntry(box, entryNode(e), "lead");
     }
+    for (const [seq, chip] of S.steerChips) chip.textContent = steerState(seq, {});
+    if (S.sendBtn) S.sendBtn.textContent = STEERABLE.has(v.status) ? "Steer" : "Send";
     if (atBottom) box.scrollTop = box.scrollHeight;
     S.lastSeq = Math.max(S.lastSeq, v.last_seq || 0);
     renderHead(v);
+    renderTeam(v);
     renderMode(v);
     renderLimit(v);
     renderApprovals(v);
@@ -458,8 +692,14 @@
   }
 
   function cancelControls() {
-    const stopJobs = el("input", { type: "checkbox" });
-    const jobsRow = el("label", { class: "as-check" }, stopJobs, el("span", {}, "Also stop the running jobs"));
+    // Checked by default: a cancelled session should not leave paid SageMaker jobs running.
+    const stopJobs = el("input", { type: "checkbox", checked: "true" });
+    const jobsRow = el(
+      "label",
+      { class: "as-check" },
+      stopJobs,
+      el("span", {}, "Also stop the running SageMaker jobs (untick to let them finish)")
+    );
     const box = el(
       "div",
       { class: "as-confirm", hidden: "true" },
@@ -610,11 +850,219 @@
     );
   }
 
+  // --- team: lane strip, review panel, wake -----------------------------------------------
+  const ROLE_TEXT = { lead: "Lead", worker: "Worker", reviewer: "Reviewer", critic: "Critic" };
+  const CRITIC_ITEM_TEXT = {
+    leakage: "Leakage screen",
+    baseline: "Baseline compared",
+    split: "Split and held-out metric",
+    metric: "Metric fits the task",
+    fair_comparison: "Fair comparison",
+    unverified_numbers: "Unverified numbers",
+    leakage_risk: "Leakage risk handled",
+    baseline_planned: "Baseline planned",
+  };
+  const CRITIC_VERDICT_TEXT = { ok: "ok", concern: "concern", no_evidence: "no evidence" };
+  const CRITIC_VERDICT_CLS = { ok: "ok", concern: "fail", no_evidence: "" };
+  const VERDICT_CLS = { supported: "ok", unsupported: "fail", contradicted: "fail" };
+
+  function laneCard(la) {
+    const selected = (la.role === "lead" ? null : la.agent_id) === S.lane;
+    const open = (la.pending_approvals || []).length;
+    const draftHint = el("div", { class: "hint as-lane-draft" });
+    S.draftChips.set(la.role === "lead" ? "lead" : la.agent_id, draftHint);
+    return el(
+      "button",
+      {
+        class: `as-lane${selected ? " is-selected" : ""}`,
+        "aria-pressed": String(selected),
+        title: "Show this agent's transcript",
+        onclick: () => selectLane(la.role === "lead" ? null : la.agent_id),
+      },
+      el("div", { class: "as-lane-head" }, el("span", { class: `as-dot as-dot-${DOT[la.status] || "run"}`, "aria-hidden": "true" }), el("strong", {}, la.label), badge(ROLE_TEXT[la.role] || la.role)),
+      el("div", { class: "hint" }, la.model_id || "default model"),
+      el("div", { class: "as-lane-row" }, `${STATUS_TEXT[la.status] || la.status} · ${la.stage}`),
+      el("div", { class: "as-lane-row" }, "Turns ", el("span", { class: "val" }, String(la.turns)), " · spend ", el("span", { class: "val" }, money(la.spend_usd))),
+      open ? badge(`${open} approval${open > 1 ? "s" : ""}`, "run") : null,
+      draftHint
+    );
+  }
+
+  function renderTeam(v) {
+    const t = v.team;
+    const N = S.N;
+    N.lanes.hidden = !t;
+    N.wake.hidden = !(t && t.wake_pending);
+    if (!t) {
+      N.review.hidden = true;
+      N.critic.hidden = true;
+      N.planCritic.hidden = true;
+      delete S.keys.critic; // a hidden panel keeps no cache: it is rebuilt when it shows again
+      delete S.keys.planCritic;
+      return;
+    }
+    if (S.lane && !t.lanes.some((l) => l.agent_id === S.lane)) selectLane(null);
+    const laneKeyStr = JSON.stringify([S.lane, t.lanes.map((l) => [l.agent_id, l.status, l.stage, l.turns, l.spend_usd, (l.pending_approvals || []).length])]);
+    if (S.keys.lanes !== laneKeyStr) {
+      S.keys.lanes = laneKeyStr;
+      S.draftChips = new Map();
+      N.lanes.replaceChildren(
+        el("div", { class: "row" }, el("h3", { style: "margin:0" }, "Team"), el("div", { class: "spacer" }), el("span", { class: "hint" }, "Team spend "), el("span", { class: "val" }, money(t.spend_usd)), el("span", { class: "hint" }, ` of ${money(t.limit_usd)} (one shared cap)`)),
+        el("div", { class: "as-lanes" }, ...t.lanes.map(laneCard))
+      );
+      for (const key of S.drafts.keys()) paintDraft(key);
+    }
+    const sel = t.lanes.find((l) => l.agent_id === S.lane);
+    N.laneNote.hidden = !sel;
+    N.laneNote.textContent = sel ? `You are reading ${sel.label}. A message you send goes to the lead.` : "";
+    renderWake(t);
+    renderReview(t);
+    renderCritic(t);
+    renderPlanCritic(t);
+  }
+
+  // The critic is advisory: it never blocks or approves. Every number in a note that no engine
+  // result holds is marked, like the review's claims.
+  function renderCriticPanel(node, name, c, cfg) {
+    const key = JSON.stringify(c || null);
+    node.hidden = !c || c.state === "none";
+    if (node.hidden) {
+      delete S.keys[name];
+      return;
+    }
+    if (S.keys[name] === key) return;
+    S.keys[name] = key;
+    const stateText = cfg.states[c.state] || c.state;
+    const marked = (nums) => ((nums || []).length ? el("span", { class: "badge fail", title: "Numbers that no engine result contains" }, `⚠ unverified: ${nums.join(", ")}`) : null);
+    node.replaceChildren(
+      el("h3", { style: "margin-top:0" }, cfg.title, " ", badge(cfg.badge)),
+      el("p", {}, stateText),
+      c.same_model ? el("p", { class: "as-failure" }, "The critic uses the same model family as the lead or a worker, so the objection is weaker.") : null,
+      c.items.length
+        ? el(
+            "table",
+            {},
+            el("thead", {}, el("tr", {}, el("th", {}, "Check"), el("th", {}, "Verdict"), el("th", {}, "Note"))),
+            el(
+              "tbody",
+              {},
+              ...c.items.map((x) =>
+                el(
+                  "tr",
+                  { class: x.verdict === "concern" ? "as-concern" : "" },
+                  el("td", {}, CRITIC_ITEM_TEXT[x.item] || x.item),
+                  el("td", {}, badge(CRITIC_VERDICT_TEXT[x.verdict] || x.verdict, CRITIC_VERDICT_CLS[x.verdict] || "")),
+                  el("td", { class: "as-untrusted" }, x.note || "", marked(x.unverified_numbers))
+                )
+              )
+            )
+          )
+        : null,
+      c.strongest_objection
+        ? el("div", {}, label("Strongest objection"), el("p", { class: "as-untrusted" }, c.strongest_objection, marked(c.objection_unverified_numbers)), el("p", { class: "hint" }, `${cfg.change} ${c.would_change_pick}`))
+        : null
+    );
+  }
+
+  function renderCritic(t) {
+    renderCriticPanel(S.N.critic, "critic", t.critic, {
+      title: "Critic",
+      badge: "advisory",
+      change: "Would it change the pick?",
+      states: {
+        running: "The critic is arguing against the pick.",
+        done: "The critic is finished. It is advisory: it did not change anything.",
+        failed: "The critic did not finish, so the pick was not argued against.",
+      },
+    });
+  }
+
+  // The plan critic reads the plan before any worker starts. It can hold the worker card until
+  // you approve; it cannot start or approve anything itself.
+  function renderPlanCritic(t) {
+    renderCriticPanel(S.N.planCritic, "planCritic", t.plan_critic, {
+      title: "Plan critic",
+      badge: "can hold the start",
+      change: "Would it change the plan?",
+      states: {
+        running: "The plan critic is reading the plan.",
+        done: "The plan critic is finished. If it objects, the worker card waits for you.",
+        failed: "The plan critic did not finish, so nothing was held.",
+      },
+    });
+  }
+
+  function renderWake(t) {
+    const N = S.N;
+    if (!t.wake_pending) return;
+    if (N.wake.childElementCount) return;
+    N.wake.replaceChildren(
+      el(
+        "div",
+        { class: "row" },
+        el("strong", {}, "Waiting for you: the workers finished."),
+        el("div", { class: "spacer" }),
+        el(
+          "button",
+          {
+            class: "primary",
+            onclick: () =>
+              attempt(async () => {
+                N.wake.replaceChildren();
+                apply(await api.post(`/agent/sessions/${S.sid}/resume`));
+                restart();
+              }),
+          },
+          "Continue"
+        )
+      ),
+      el("p", { class: "hint" }, "The server does not restart the lead by itself. Continue lets it read the workers' reports and start the review.")
+    );
+  }
+
+  function renderReview(t) {
+    const N = S.N;
+    const r = t.review;
+    const key = JSON.stringify(r);
+    N.review.hidden = r.state === "none" && !r.verdicts.length;
+    if (N.review.hidden || S.keys.review === key) return;
+    S.keys.review = key;
+    const stateText =
+      {
+        running: "The reviewer is checking the claims.",
+        done: "The review is finished.",
+        failed: "The review did not finish: no verdicts were given, so these claims were not checked.",
+        none: "",
+      }[r.state] || r.state;
+    N.review.replaceChildren(
+      el("h3", { style: "margin-top:0" }, "Independent review"),
+      el("p", {}, stateText),
+      r.same_model ? el("p", { class: "as-failure" }, "The reviewer uses the same model family as a worker, so this check is weaker.") : null,
+      r.verdicts.length
+        ? el(
+            "table",
+            {},
+            el("thead", {}, el("tr", {}, el("th", {}, "Worker"), el("th", {}, "Claim"), el("th", {}, "Verdict"))),
+            el("tbody", {}, ...r.verdicts.map((x) => el("tr", {}, el("td", {}, x.label || ""), el("td", { class: "as-untrusted" }, x.text || x.claim_id, (x.unverified_numbers || []).length ? el("span", { class: "badge fail", title: "Numbers in this claim that no tool result of the worker contains" }, `⚠ unverified: ${x.unverified_numbers.join(", ")}`) : null), el("td", {}, badge(x.verdict, VERDICT_CLS[x.verdict] || "")))))
+          )
+        : null
+    );
+  }
+
   // --- approvals -------------------------------------------------------------------------
   const shownHash = (a) => (a.status === "edit_proposed" && a.edited_hash ? a.edited_hash : a.args_hash);
 
+  // Cards of the lead and of every member. A member's card is marked with its lane label and is
+  // decided through the lead (the server checks the member against the lead and the owner).
+  function allPending(v) {
+    const own = (v.pending_approvals || []).map((a) => ({ ...a }));
+    const lanes = v.team ? v.team.lanes.filter((l) => l.role !== "lead") : [];
+    for (const lane of lanes) for (const a of lane.pending_approvals || []) own.push({ ...a, _agent: lane.agent_id, _lane: lane.label });
+    return own;
+  }
+
   function renderApprovals(v) {
-    const pending = v.pending_approvals || [];
+    const pending = allPending(v);
     const panel = S.N.approvals;
     panel.hidden = !pending.length;
     const ids = new Set();
@@ -642,8 +1090,16 @@
                 class: "ghost",
                 onclick: () =>
                   attempt(async () => {
-                    const items = shown.map((a) => ({ approval_id: a.approval_id, args_hash: shownHash(a) }));
-                    apply(await api.post(`/agent/sessions/${S.sid}/approvals/batch`, { items }));
+                    // One request per lane: the batch route takes one agent_id.
+                    const groups = new Map();
+                    for (const a of shown) {
+                      const g = groups.get(a._agent || "") || [];
+                      g.push({ approval_id: a.approval_id, args_hash: shownHash(a) });
+                      groups.set(a._agent || "", g);
+                    }
+                    for (const [agent, items] of groups) {
+                      apply(await api.post(`/agent/sessions/${S.sid}/approvals/batch`, agent ? { items, agent_id: agent } : { items }));
+                    }
                     restart();
                   }),
               },
@@ -690,7 +1146,7 @@
       )
     );
     const kids = [
-      el("div", { class: "row" }, el("strong", { class: "as-tool" }, a.tool), badge(a.kind), edited ? badge("edit awaiting your approval", "run") : null, el("div", { class: "spacer" }), el("span", { class: "id" }, a.approval_id)),
+      el("div", { class: "row" }, a._lane ? badge(`from ${a._lane}`, "run") : null, el("strong", { class: "as-tool" }, a.tool), badge(a.kind), edited ? badge("edit awaiting your approval", "run") : null, el("div", { class: "spacer" }), el("span", { class: "id" }, a.approval_id)),
       label(edited ? "Original arguments" : "Arguments"),
       pre(a.arguments),
     ];
@@ -705,6 +1161,7 @@
         a.estimate_basis ? el("span", { class: "hint" }, ` (${a.estimate_basis})`) : null
       )
     );
+    if (a.review && a.review.plan_critic && a.review.plan_critic.held) kids.push(planObjectsBlock(a.review.plan_critic));
     if (a.review) kids.push(reviewBlock(a.review));
     kids.push(el("p", { class: "hint" }, "Arguments hash ", el("span", { class: "id" }, hash), " · expires ", el("span", { class: "id" }, a.expires_at)));
     kids.push(
@@ -721,9 +1178,23 @@
     return el("div", { class: "as-card" }, ...kids);
   }
 
+  // The start card the plan critic holds. Every value goes in as text, never as markup.
+  function planObjectsBlock(pc) {
+    const concerns = (pc.items || []).filter((x) => x.verdict === "concern");
+    return el(
+      "div",
+      { class: "as-review as-concern" },
+      el("h3", { style: "margin-top:0" }, "Critic objects ", badge("held for you", "fail")),
+      el("p", {}, "The plan critic found a concern. Nothing starts until you approve anyway or reject; a rejection tells the lead to revise."),
+      ...concerns.map((x) => el("p", { class: "as-untrusted" }, `${CRITIC_ITEM_TEXT[x.item] || x.item}: ${x.note || ""}`)),
+      pc.strongest_objection ? el("p", { class: "as-untrusted" }, `Strongest objection: ${pc.strongest_objection}`) : null,
+      pc.same_model ? el("p", { class: "as-failure" }, "The critic uses the same model family as the lead or a worker, so the objection is weaker.") : null
+    );
+  }
+
   function reviewBlock(review) {
     const rows = Object.keys(review)
-      .filter((k) => k !== "content")
+      .filter((k) => k !== "content" && k !== "plan_critic")
       .sort()
       .map((k) => el("tr", {}, el("td", {}, REVIEW_LABELS[k] || k), el("td", { class: "id" }, Array.isArray(review[k]) ? review[k].map(cell).join("; ") : cell(review[k]))));
     return el(
@@ -738,6 +1209,7 @@
   function decide(a, decision, extra = {}) {
     return attempt(async () => {
       const body = { decision, args_hash: shownHash(a), ...extra };
+      if (a._agent) body.agent_id = a._agent;
       apply(await api.post(`/agent/sessions/${S.sid}/approvals/${a.approval_id}`, body));
       restart();
     });
@@ -807,6 +1279,7 @@
     estimate_unavailable: "its cost cannot be estimated",
     spend_cap: "it would go over the Autopilot spending limit",
     guard_refused_before: "a safety check refused a step earlier",
+    team_start: "it starts team members that run paid model calls",
     default_require_approval: "it needs your OK",
   };
 
@@ -852,8 +1325,12 @@
     const line = (mark, text, hint) =>
       el("div", { class: "as-line" }, el("span", { class: "as-mark", "aria-hidden": "true" }, mark), el("span", {}, text), hint ? el("span", { class: "hint" }, ` ${hint}`) : null);
     switch (e.kind) {
-      case "user_message":
-        return row("user", el("div", { class: "as-who" }, "You"), el("div", { class: "as-text" }, e.text || ""));
+      case "user_message": {
+        if (!data.steer) return row("user", el("div", { class: "as-who" }, "You"), el("div", { class: "as-text" }, e.text || ""));
+        const chip = el("span", { class: "as-steer-state" }, steerState(e.seq, data));
+        S.steerChips.set(e.seq, chip);
+        return row("user", el("div", { class: "as-who" }, "You (steer) ", chip), el("div", { class: "as-text" }, e.text || ""));
+      }
       case "assistant_text":
         return row("assistant", el("div", { class: "as-who" }, "Assistant"), el("div", { class: "as-text" }, e.text || ""));
       case "plan":

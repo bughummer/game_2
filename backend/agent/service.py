@@ -44,10 +44,16 @@ from backend.agent.jobs import (
 )
 from backend.agent.limits import LimitName, raise_limit
 from backend.agent.results import ScrubContext, scrub_sensitive
-from backend.agent.store import SessionInUse, SessionStore
+from backend.agent.steer import (
+    MAX_STEER_CHARS,
+    MAX_UNTAKEN_STEERS,
+    STEERABLE,
+    untaken_count,
+)
+from backend.agent.store import SessionInUse, SessionLoadError, SessionStore
 from backend.agent.tools import ToolContext, ToolOutput
 from backend.agent.uploads import RowCounter, dataset_id_for, format_for
-from backend.agent.view import SessionView, build_view
+from backend.agent.view import SessionView, build_team_view, build_view
 from backend.audit import AuditWriteError
 from backend.auth import Principal
 from backend.errors import (
@@ -55,6 +61,7 @@ from backend.errors import (
     AuthorizationError,
     ConflictError,
     FeatureDisabledError,
+    NotFoundError,
     ValidationError,
 )
 from backend.services.datasets import DatasetParseError
@@ -87,6 +94,11 @@ MAX_PAGE_SIZE = 100
 
 CODE_CANCELLED = "CANCELLED"
 CODE_APPROVAL_REJECTED = "APPROVAL_REJECTED"
+#: Added to the rejection of a start card the plan critic held (the lead revises its plan).
+PLAN_DECLINED_TEXT = (
+    " The plan critic had objected to this plan and the owner declined it. "
+    "Revise the plan to answer the objection, then call start_workers again."
+)
 CODE_APPROVAL_EXPIRED = "APPROVAL_EXPIRED"
 CODE_DEFERRED = "DEFERRED_WAITING_FOR_USER"
 FAIL_AUDIT = "audit_failed"
@@ -241,6 +253,8 @@ class AgentService:
         self._orchestrator = orchestrator
         #: What tools reach through ``ctx.services``; used to rebuild an edited request's review.
         self._services = services
+        #: The ``TeamService`` when teams are on (set by the wiring).
+        self.team: Any = None
 
     # ------------------------------------------------------------------ accessors
     @property
@@ -318,26 +332,77 @@ class AgentService:
         """Answer the agent while the session waits for the user (Req 1.6)."""
         self._require_enabled()
         user = self._user(who)
+        steered = False
         with self._owned(session_id, user) as s:
             text = scrub_sensitive(validate_text(text, what="message"), ScrubContext())
-            if s.status is not SessionStatus.WAITING_FOR_USER:
+            if s.status in STEERABLE:
+                self._steer(s, text, user)
+                steered = (
+                    s.status is not SessionStatus.RUNNING
+                )  # kick only a running session (its worker may be gone)
+            elif s.status is not SessionStatus.WAITING_FOR_USER:
                 raise ConflictError(
                     f"Session {session_id} is {s.status.value}; a message can be sent only "
                     "while it waits for the user.",
-                    {"session_id": session_id, "reason": "not_waiting_for_user",
-                     "status": s.status.value},
+                    {
+                        "session_id": session_id,
+                        "reason": "not_waiting_for_user",
+                        "status": s.status.value,
+                    },
                 )
-            s.epoch += 1
-            s.guard_refusals = []
-            self._add(s, "user_message", text=text)
-            self._set_status(s, SessionStatus.RUNNING)
-        self._kick(session_id)
+            else:
+                s.epoch += 1
+                s.guard_refusals = []
+                if s.team is not None:
+                    s.team.wake_pending = False
+                self._add(s, "user_message", text=text)
+                self._set_status(s, SessionStatus.RUNNING)
+        if not steered:
+            self._kick(session_id)
         return self._view(session_id)
 
-    def resume(self, who: Principal, session_id: str) -> SessionView:
-        """Restart the loop of a retriable failure, a stale run or a job wait (Req 2.9, 6.10)."""
+    def _steer(self, s: Session, text: str, user: str) -> None:
+        """Store a message sent while the agent works. No epoch bump, no status change."""
+        if len(text) > MAX_STEER_CHARS:
+            raise ValidationError(
+                f"A steer message can be at most {MAX_STEER_CHARS:,} characters.",
+                {"field": "message", "max_length": str(MAX_STEER_CHARS)},
+            )
+        if untaken_count(s) >= MAX_UNTAKEN_STEERS:
+            raise ConflictError(
+                f"Session {s.session_id} already has {MAX_UNTAKEN_STEERS} steer messages "
+                "the agent has not read yet. Wait for it to take them.",
+                {"session_id": s.session_id, "reason": "too_many_steers"},
+            )
+        entry = self._add(s, "user_message", text=text, data={"steer": True})
+        self._write_audit(
+            s,
+            AgentAuditRecord(
+                session_id=s.session_id,
+                owner=s.owner,
+                actor=user,
+                seq=0,
+                event_type="agent_steer",
+                at=self._clock(),
+                result_status="success",
+                detail={
+                    "text_sha256": hashlib.sha256(text.encode()).hexdigest()[:16],
+                    "entry_seq": str(entry.seq),
+                },
+            ),
+        )
+
+    def resume(
+        self, who: Principal, session_id: str, *, agent_id: str | None = None
+    ) -> SessionView:
+        """Restart the loop of a retriable failure, a stale run or a job wait (Req 2.9, 6.10).
+
+        ``agent_id`` resumes a team member of the lead ``session_id``.
+        """
         self._require_enabled()
         user = self._user(who)
+        lead_id = session_id
+        session_id = self._agent_target(user, lead_id, agent_id)
         current = self._store.load(session_id).session
         self._check_owner(current, user)
         observed = self._observe_jobs(current)
@@ -350,14 +415,26 @@ class AgentService:
             s.failure = None
             s.retriable = False
             s.guard_refusals = []
+            if s.team is not None:
+                s.team.wake_pending = False
             s.last_activity_at = self._clock()
             self._set_status(s, SessionStatus.RUNNING)
         self._kick(session_id)
-        return self._view(session_id)
+        return self._view(lead_id)
 
     # ------------------------------------------------------------------ reads
-    def get_session(self, who: Principal, session_id: str, *, after_seq: int = 0) -> SessionView:
+    def get_session(
+        self,
+        who: Principal,
+        session_id: str,
+        *,
+        after_seq: int = 0,
+        agent_id: str | None = None,
+    ) -> SessionView:
+        """The caller's session view. ``agent_id`` reads one team member's lane of the lead
+        ``session_id``: the member must belong to that lead and to the caller."""
         user = self._user(who)
+        session_id = self._agent_target(user, session_id, agent_id)
         session = self._store.load(session_id).session
         self._check_owner(session, user)
         if self._overdue(session, self._clock()):
@@ -369,7 +446,7 @@ class AgentService:
             with self._store.transaction(session_id) as s:
                 apply_observations(s, observed, self._clock())
             session = self._store.load(session_id).session
-        return build_view(session, max(0, int(after_seq)))
+        return self._build(session, max(0, int(after_seq)))
 
     def _observe_jobs(self, session: Session) -> list[JobObservation]:
         """Terminal states of unfinished awaited jobs, read outside any transaction."""
@@ -384,7 +461,9 @@ class AgentService:
         user = self._user(who)
         size = min(MAX_PAGE_SIZE, max(1, int(limit)))
         page = self._store.list_for_owner(user, limit=size, cursor=cursor)
-        items = [item for item in page.items if item.owner == user]
+        # Workers and reviewers are shown on their lead's page, not as sessions of their own.
+        hidden = ("worker", "reviewer", "critic")
+        items = [i for i in page.items if i.owner == user and i.team_role not in hidden]
         return SessionPage(items=items, next_cursor=page.next_cursor)
 
     def audit_trail(self, who: Principal, session_id: str) -> list[Any]:
@@ -405,8 +484,11 @@ class AgentService:
         args_hash: str,
         edited_args: dict[str, Any] | None = None,
         reason: str | None = None,
+        agent_id: str | None = None,
     ) -> SessionView:
         """Record one user decision (Req 4.6 to 4.12). Never runs a handler.
+
+        ``agent_id`` decides a card that lives in a team member's session, from the lead's page.
 
         ``args_hash`` must equal the hash of the arguments the user was shown: ``edited_hash``
         while an edit is proposed, otherwise ``args_hash``. Approve and reject set the session
@@ -415,6 +497,8 @@ class AgentService:
         """
         self._require_enabled()
         user = self._user(who)
+        lead_id = session_id
+        session_id = self._agent_target(user, lead_id, agent_id)
         if decision not in DECISIONS:
             raise ValidationError(
                 "The decision must be 'approve', 'reject' or 'edit'.", {"field": "decision"}
@@ -446,10 +530,15 @@ class AgentService:
             raise refusal
         if running and decision != "edit":
             self._kick(session_id)
-        return self._view(session_id)
+        return self._view(lead_id)
 
     def decide_batch(
-        self, who: Principal, session_id: str, items: list[BatchItem | dict[str, Any]]
+        self,
+        who: Principal,
+        session_id: str,
+        items: list[BatchItem | dict[str, Any]],
+        *,
+        agent_id: str | None = None,
     ) -> SessionView:
         """Approve up to 10 displayed requests at once (Req 4.13).
 
@@ -458,6 +547,8 @@ class AgentService:
         """
         self._require_enabled()
         user = self._user(who)
+        lead_id = session_id
+        session_id = self._agent_target(user, lead_id, agent_id)
         if not isinstance(items, list) or not 1 <= len(items) <= MAX_BATCH_ITEMS:
             raise ValidationError(
                 f"A batch approval takes 1 to {MAX_BATCH_ITEMS} items.",
@@ -475,9 +566,7 @@ class AgentService:
             self._expire_in(s, now)
             approved = 0
             for item in parsed:
-                approval = next(
-                    (a for a in s.approvals if a.approval_id == item.approval_id), None
-                )
+                approval = next((a for a in s.approvals if a.approval_id == item.approval_id), None)
                 if self._refusal(session_id, item.approval_id, approval, item.args_hash):
                     continue
                 self._approve(s, approval, user, now, batch_id=batch_id)  # type: ignore[arg-type]
@@ -485,7 +574,7 @@ class AgentService:
             running = s.status is SessionStatus.RUNNING
         if running and approved:
             self._kick(session_id)
-        return self._view(session_id)
+        return self._view(lead_id)
 
     def expire_approvals(self, session_id: str, now: datetime | None = None) -> int:
         """Mark every undecided request past ``expires_at`` as ``expired`` (Req 4.12).
@@ -574,6 +663,8 @@ class AgentService:
         summary = "The user rejected this call. It was not run."
         if reason:
             summary += f" Reason: {reason}"
+        if ((approval.review or {}).get("plan_critic") or {}).get("held"):
+            summary += PLAN_DECLINED_TEXT
         # Only the head use gets its result now. A later (pre-created) one stays pending, so
         # the loop gives it the rejection result in request order (Req 2.6).
         pending = s.pending_tool_use_ids
@@ -633,6 +724,7 @@ class AgentService:
             services=self._services,
             clock=self._clock,
             inputs=self._inputs,
+            team=self.team,
         )
         try:
             model = spec.input_model.model_validate(edited)
@@ -673,9 +765,7 @@ class AgentService:
 
     def _expire_in(self, s: Session, now: datetime) -> int:
         """The expiry sweep, inside a transaction. Returns the number of requests expired."""
-        overdue = [
-            a for a in s.approvals if a.status in _PENDING_APPROVALS and now > a.expires_at
-        ]
+        overdue = [a for a in s.approvals if a.status in _PENDING_APPROVALS and now > a.expires_at]
         if not overdue:
             return 0
         for approval in overdue:
@@ -786,8 +876,9 @@ class AgentService:
             self._audit.write(s, record)
         except AuditWriteError:
             # Recorded on the session; the loop then runs no further Mutating or Costly tool.
-            LOGGER.error("Event %s of session %s could not be audited", record.event_type,
-                         s.session_id)
+            LOGGER.error(
+                "Event %s of session %s could not be audited", record.event_type, s.session_id
+            )
             s.audit_failed = True
 
     @staticmethod
@@ -863,9 +954,7 @@ class AgentService:
                     {"session_id": session_id, "reason": "upload_in_progress"},
                 )
             s.local_files = [f.to_ref() for f in parsed]
-            self._add(
-                s, "status", data={"status": s.status.value, "local_files": len(parsed)}
-            )
+            self._add(s, "status", data={"status": s.status.value, "local_files": len(parsed)})
         return self._view(session_id)
 
     def client_action(self, who: Principal, session_id: str) -> ClientActionView | None:
@@ -925,8 +1014,12 @@ class AgentService:
             ref, profile = self._register_upload(uri, file)
         except Exception as exc:
             self._discard(uri)
-            error = exc if isinstance(exc, AppError) else ValidationError(
-                "The uploaded file could not be registered.", {"reason": type(exc).__name__}
+            error = (
+                exc
+                if isinstance(exc, AppError)
+                else ValidationError(
+                    "The uploaded file could not be registered.", {"reason": type(exc).__name__}
+                )
             )
             with self._owned(session_id, user) as s:
                 if s.client_action is not None and s.client_action.action_id == action_id:
@@ -936,8 +1029,7 @@ class AgentService:
                     "error",
                     text=f"The upload of {file.name} failed: {error.message} "
                     "Nothing was registered; you can retry.",
-                    data={"category": "upload_failed", "code": error.code,
-                          "action_id": action_id},
+                    data={"category": "upload_failed", "code": error.code, "action_id": action_id},
                 )
             raise error from None
         with self._owned(session_id, user) as s:
@@ -1074,15 +1166,16 @@ class AgentService:
             if s.status in (SessionStatus.COMPLETED, SessionStatus.CANCELLED):
                 raise ConflictError(
                     f"Session {session_id} is {s.status.value}; its mode cannot be changed.",
-                    {"session_id": session_id, "reason": "session_finished",
-                     "status": s.status.value},
+                    {
+                        "session_id": session_id,
+                        "reason": "session_finished",
+                        "status": s.status.value,
+                    },
                 )
             now = self._clock()
             chosen, grant = self._autopilot(user, mode, max_estimated_spend_usd, s.limits, now)
             if grant is not None:
-                grant = grant.model_copy(
-                    update={"spend_at_enable": s.counters.estimated_spend_usd}
-                )
+                grant = grant.model_copy(update={"spend_at_enable": s.counters.estimated_spend_usd})
             previous = s.mode
             s.mode = chosen
             s.autopilot = grant
@@ -1110,29 +1203,36 @@ class AgentService:
         return self._view(session_id)
 
     def continue_after_limit(
-        self, who: Principal, session_id: str, limit: LimitName | str, amount: Any
+        self,
+        who: Principal,
+        session_id: str,
+        limit: LimitName | str,
+        amount: Any,
+        *,
+        agent_id: str | None = None,
     ) -> SessionView:
         """Raise the reached limit by the confirmed positive amount and resume (Req 9.3, 9.7).
 
         Applies only while the session waits for the user after a limit stop, and only to the
         limit that stopped it. A missing, zero or negative amount raises ``ValidationError`` and
-        leaves the limits and the ``waiting_for_user`` status unchanged.
+        leaves the limits and the ``waiting_for_user`` status unchanged. ``agent_id`` raises and
+        resumes a team member of the lead ``session_id`` (stopped by a team cap); the raise also
+        goes to the lead, so the team ledger and the other members get it too.
         """
         self._require_enabled()
         user = self._user(who)
         try:
             name = LimitName(limit)
         except ValueError:
-            raise ValidationError(
-                f"Unknown session limit {limit!r}.", {"field": "limit"}
-            ) from None
+            raise ValidationError(f"Unknown session limit {limit!r}.", {"field": "limit"}) from None
+        lead_id = session_id
+        session_id = self._agent_target(user, lead_id, agent_id)
         with self._owned(session_id, user) as s:
             reached = self._reached_limit(s)
             if reached is None:
                 raise ConflictError(
                     f"Session {session_id} is not stopped at a session limit.",
-                    {"session_id": session_id, "reason": "not_at_limit",
-                     "status": s.status.value},
+                    {"session_id": session_id, "reason": "not_at_limit", "status": s.status.value},
                 )
             if name.value != reached:
                 raise ValidationError(
@@ -1165,8 +1265,24 @@ class AgentService:
                 ),
             )
             self._set_status(s, SessionStatus.RUNNING)
+        if session_id != lead_id:
+            with self._owned(lead_id, user) as lead:
+                lead.limits = raise_limit(lead.limits, name, amount)
+        self._share_limits(user, lead_id)
         self._kick(session_id)
-        return self._view(session_id)
+        return self._view(lead_id)
+
+    def _share_limits(self, user: str, lead_id: str) -> None:
+        """A raised limit on a lead reaches the team ledger and every member (one at a time)."""
+        if self.team is None:
+            return
+        lead = self._store.load(lead_id).session
+        for member_id in self.team.share_limits(lead):
+            try:
+                with self._owned(member_id, user) as member:
+                    member.limits = lead.limits
+            except Exception:
+                LOGGER.exception("Team member %s did not get the raised limit", member_id)
 
     @staticmethod
     def _reached_limit(s: Session) -> str | None:
@@ -1184,18 +1300,21 @@ class AgentService:
         return None
 
     # ------------------------------------------------------------------ cancel
-    def cancel(self, who: Principal, session_id: str, *, stop_jobs: bool = False) -> SessionView:
+    def cancel(self, who: Principal, session_id: str, *, stop_jobs: bool = True) -> SessionView:
         """Set ``cancelled``, reject pending approvals and give pending uses cancelled results.
 
-        Running awaited jobs keep running unless ``stop_jobs`` is true (the user answered yes,
-        Req 6.13); then each is stopped through the orchestrator's stop path and audited.
+        By default every running awaited job is stopped through the orchestrator's stop path
+        and audited (owner decision 2026-12-25: a cancelled session must not leave paid jobs
+        running). ``stop_jobs=False`` lets them finish (Req 6.13).
         """
         self._require_enabled()
         user = self._user(who)
         current = self._store.load(session_id).session
         self._check_owner(current, user)
         if current.status is SessionStatus.CANCELLED:
-            return build_view(current)
+            # Idempotent, but a member whose cancel failed the first time is tried again.
+            self._cancel_members(user, session_id, stop_jobs=stop_jobs)
+            return self._view(session_id)
         with self._owned(session_id, user) as s:
             if s.status is SessionStatus.CANCELLED:
                 pass  # cancelled between the load and the lock; saving again is harmless
@@ -1206,7 +1325,25 @@ class AgentService:
                 )
             else:
                 self._apply_cancel(s, user, stop_jobs=stop_jobs)
+        self._cancel_members(user, session_id, stop_jobs=stop_jobs)
         return self._view(session_id)
+
+    def _cancel_members(self, user: str, lead_id: str, *, stop_jobs: bool) -> None:
+        """Cancel the team members of a cancelled lead, one transaction each (never nested)."""
+        lead = self._store.load(lead_id).session
+        if lead.team is None or lead.team.role != "lead":
+            return
+        for child_id in list(lead.team.children):
+            try:
+                with self._owned(child_id, user) as child:
+                    if child.status not in (
+                        SessionStatus.COMPLETED,
+                        SessionStatus.FAILED,
+                        SessionStatus.CANCELLED,
+                    ):
+                        self._apply_cancel(child, user, stop_jobs=stop_jobs)
+            except Exception:
+                LOGGER.exception("Team member %s could not be cancelled", child_id)
 
     def _stop_jobs(self, s: Session, user: str) -> None:
         """Stop every awaited job that has not ended, one ``job_stopped`` audit record each."""
@@ -1223,8 +1360,9 @@ class AgentService:
                 try:
                     stop(job.execution_id)
                 except Exception as exc:  # one failed stop must not leave the others running
-                    LOGGER.warning("Could not stop job %s: %s", job.execution_id,
-                                   type(exc).__name__)
+                    LOGGER.warning(
+                        "Could not stop job %s: %s", job.execution_id, type(exc).__name__
+                    )
                     result = "failure"
                     detail["reason"] = type(exc).__name__
             self._write_audit(
@@ -1353,7 +1491,9 @@ class AgentService:
                 f"Session {sid} waits for an approval decision.",
                 {"session_id": sid, "reason": "approval_pending", "status": status.value},
             )
-        if status is SessionStatus.WAITING_FOR_USER:
+        if status is SessionStatus.WAITING_FOR_USER and not (
+            s.team is not None and s.team.wake_pending
+        ):
             raise ConflictError(
                 f"Session {sid} waits for the user; send a message to continue.",
                 {"session_id": sid, "reason": "waiting_for_user", "status": status.value},
@@ -1416,7 +1556,38 @@ class AgentService:
             LOGGER.exception("Runner kick for session %s failed", session_id)
 
     def _view(self, session_id: str) -> SessionView:
-        return build_view(self._store.load(session_id).session)
+        return self._build(self._store.load(session_id).session)
+
+    def _build(self, session: Session, after_seq: int = 0) -> SessionView:
+        """The view, with the team's lanes when the session leads one (members read, no lock)."""
+        view = build_view(session, after_seq)
+        if session.team is not None and session.team.role == "lead" and session.team.children:
+            members: list[Session] = []
+            for child_id in session.team.children:
+                try:
+                    members.append(self._store.load(child_id).session)
+                except SessionLoadError:
+                    continue
+            spend = self.team.ledger_for(session).spend if self.team is not None else None
+            view.team = build_team_view(session, members, spend_usd=spend)
+        return view
+
+    def _agent_target(self, user: str, lead_id: str, agent_id: str | None) -> str:
+        """The session a decision applies to: the lead itself, or one of its team members.
+
+        The member must be listed by the lead, name the lead, and have the same owner.
+        """
+        if not agent_id or agent_id == lead_id:
+            return lead_id
+        lead = self._store.load(lead_id).session
+        self._check_owner(lead, user)
+        if lead.team is None or agent_id not in lead.team.children:
+            raise NotFoundError("No such team member.", {"agent_id": agent_id[:64]})
+        child = self._store.load(agent_id).session
+        self._check_owner(child, user)
+        if child.team is None or child.team.lead_id != lead_id:
+            raise NotFoundError("No such team member.", {"agent_id": agent_id[:64]})
+        return agent_id
 
     def _add(self, s: Session, kind: str, **kwargs: Any) -> TranscriptEntry:
         entry = TranscriptEntry(seq=s.next_seq, at=self._clock(), kind=kind, **kwargs)  # type: ignore[arg-type]

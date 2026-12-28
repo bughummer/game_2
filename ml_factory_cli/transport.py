@@ -28,7 +28,9 @@ class HttpTransport:
 
         try:
             response = self._client.request(
-                method, "/api" + path, json=body if method != "GET" else None,
+                method,
+                "/api" + path,
+                json=body if method != "GET" else None,
                 headers=self._headers,
             )
         except httpx.RequestError as exc:
@@ -83,18 +85,23 @@ class InProcessTransport:
         agent, who = self._agent, self._who
         try:
             if parts == ["agent", "config"] and method == "GET":
-                return {"enabled": self._settings.agent_enabled,
-                        "cli_poll_seconds": self._settings.agent_cli_poll_seconds}
+                return {
+                    "enabled": self._settings.agent_enabled,
+                    "cli_poll_seconds": self._settings.agent_cli_poll_seconds,
+                }
             if parts == ["agent", "sessions"]:
                 if method == "POST":
                     out = agent.create_session(
-                        who, body.get("goal"), mode=body.get("mode", "supervised"),
+                        who,
+                        body.get("goal"),
+                        mode=body.get("mode", "supervised"),
                         autopilot_max_spend_usd=body.get("autopilot_max_spend_usd"),
                     )
                 else:
                     q = parse_qs(parsed.query)
                     out = agent.list_sessions(
-                        who, limit=int(q.get("limit", [100])[0]),
+                        who,
+                        limit=int(q.get("limit", [100])[0]),
                         cursor=q.get("cursor", [None])[0],
                     )
             elif len(parts) >= 3 and parts[:2] == ["agent", "sessions"]:
@@ -109,16 +116,23 @@ class InProcessTransport:
                     out = agent.send_message(who, sid, body.get("text"))
                 elif len(tail) == 2 and tail[0] == "approvals":
                     out = agent.decide_approval(
-                        who, sid, tail[1], body.get("decision"), args_hash=body.get("args_hash"),
-                        edited_args=body.get("edited_args"), reason=body.get("reason"),
+                        who,
+                        sid,
+                        tail[1],
+                        body.get("decision"),
+                        args_hash=body.get("args_hash"),
+                        edited_args=body.get("edited_args"),
+                        reason=body.get("reason"),
                     )
                 elif tail == ["mode"]:
                     out = agent.set_mode(
-                        who, sid, body.get("mode"),
+                        who,
+                        sid,
+                        body.get("mode"),
                         max_estimated_spend_usd=body.get("max_estimated_spend_usd"),
                     )
                 elif tail == ["cancel"]:
-                    out = agent.cancel(who, sid, stop_jobs=body.get("stop_jobs", False))
+                    out = agent.cancel(who, sid, stop_jobs=body.get("stop_jobs", True))
                 elif tail == ["audit"]:
                     records = [r.model_dump(mode="json") for r in agent.audit_trail(who, sid)]
                     out = {"session_id": sid, "records": records}

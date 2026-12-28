@@ -59,7 +59,7 @@ def test_system_prompt_has_tools_and_no_user_data() -> None:
     )
     session = _session("secret-goal-text")
     text = system_prompt(session, registry)
-    assert SYSTEM_PROMPT_VERSION == "1"
+    assert SYSTEM_PROMPT_VERSION == "2"
     assert "list_datasets [read]" in text
     assert "secret-goal-text" not in text
     assert "untrusted_data" in text
@@ -98,3 +98,57 @@ def test_build_messages_maps_transcript() -> None:
     assert result.content["untrusted_data"]["data"]["summary"] == "2 datasets"
     assert isinstance(update, TextBlock) and "untrusted_data" in update.text
     assert info.compacted_through_seq == 0
+
+
+def test_a_cut_off_reply_is_followed_by_a_notice_the_model_sees() -> None:
+    from datetime import UTC, datetime
+
+    from backend.agent.context import MAX_TOKENS_REASON
+    from ml_engine.contracts.agent import TranscriptEntry
+
+    session = _session()
+    session.transcript.append(
+        TranscriptEntry(
+            seq=99,
+            at=datetime(2026, 12, 25, tzinfo=UTC),
+            kind="error",
+            data={"reason": MAX_TOKENS_REASON, "output_tokens": 8192},
+        )
+    )
+
+    messages, _ = build_messages(session, 100_000)
+
+    texts = [b.text for m in messages for b in m.blocks if isinstance(b, TextBlock)]
+    notice = [t for t in texts if t.startswith("[platform notice]")]
+    assert len(notice) == 1
+    assert "8192 tokens" in notice[0] and "exclude_features" in notice[0]
+    assert messages[-1].role == "user"
+
+
+def test_other_errors_still_stay_out_of_the_model_context() -> None:
+    from datetime import UTC, datetime
+
+    from ml_engine.contracts.agent import TranscriptEntry
+
+    session = _session()
+    session.transcript.append(
+        TranscriptEntry(
+            seq=99,
+            at=datetime(2026, 12, 25, tzinfo=UTC),
+            kind="error",
+            text="Auditing failed",
+            data={"reason": "audit_failed"},
+        )
+    )
+
+    messages, _ = build_messages(session, 100_000)
+
+    texts = [b.text for m in messages for b in m.blocks if isinstance(b, TextBlock)]
+    assert not any("Auditing failed" in t or "[platform notice]" in t for t in texts)
+
+
+def test_the_notice_key_matches_the_reason_the_loop_records() -> None:
+    from backend.agent.context import MAX_TOKENS_REASON
+    from backend.agent.loop import FAIL_MAX_TOKENS
+
+    assert MAX_TOKENS_REASON == FAIL_MAX_TOKENS

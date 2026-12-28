@@ -51,6 +51,8 @@ class ToolFlags:
     audit_action: str | None = None
     #: The result is a leakage finding, a feature proposal or a model ranking (Req 10.8).
     advisory: bool = False
+    #: Starts team members (paid model turns): needs an approval card in every mode.
+    team_start: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +73,8 @@ class ToolContext:
     services: Any
     clock: Callable[[], datetime] | None = None
     inputs: Any = None
+    #: The ``TeamService`` (team tools only); ``None`` when teams are off.
+    team: Any = None
 
 
 @dataclass(slots=True)
@@ -164,7 +168,8 @@ class ToolRegistry:
     def names(self) -> tuple[str, ...]:
         return tuple(self._tools)
 
-    def definitions(self) -> list[ToolDefinition]:
+    def definitions(self, allow: Callable[[ToolSpec], bool] | None = None) -> list[ToolDefinition]:
+        """The tool list for the model. ``allow`` keeps only the tools it accepts."""
         return [
             ToolDefinition(
                 name=spec.name,
@@ -172,4 +177,5 @@ class ToolRegistry:
                 input_schema=spec.input_model.model_json_schema(),
             )
             for spec in self._tools.values()
+            if allow is None or allow(spec)
         ]

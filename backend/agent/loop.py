@@ -78,6 +78,7 @@ from backend.agent.limits import (
     register_call,
     would_exceed_costly,
 )
+from backend.agent.live import LiveBus, StreamPublisher
 from backend.agent.narration import (
     NumberLedger,
     Policy,
@@ -89,7 +90,13 @@ from backend.agent.narration import (
 from backend.agent.policy import GateAction, GateInput, gate
 from backend.agent.prompts import system_prompt
 from backend.agent.results import ScrubContext, _ledger, scrub_sensitive, shape_result
-from backend.agent.service import CODE_APPROVAL_EXPIRED, CODE_APPROVAL_REJECTED, AgentService
+from backend.agent.service import (
+    CODE_APPROVAL_EXPIRED,
+    CODE_APPROVAL_REJECTED,
+    PLAN_DECLINED_TEXT,
+    AgentService,
+)
+from backend.agent.steer import has_untaken_after, mark_taken, place_late, untaken_count
 from backend.agent.store import (
     SessionConflict,
     SessionInUse,
@@ -97,6 +104,7 @@ from backend.agent.store import (
     SessionPersistError,
     SessionStore,
 )
+from backend.agent.team import LEAD_TOOLS, TEAM_TOOLS
 from backend.agent.tools import (
     RESERVED_PRIVILEGED_PREFIXES,
     ToolContext,
@@ -254,11 +262,21 @@ class AgentLoop:
         self._estimator = estimator
         #: Told the session id whenever a session starts waiting for a job (the job watcher).
         self.on_waiting_for_job = on_waiting_for_job
+        #: In-memory preview channel for the chat page; ``None`` means no streaming.
+        self.live: LiveBus | None = None
+        #: The ``TeamService`` and the per-model client pool; ``None`` when teams are off.
+        self.team: Any = None
+        self.clients: Any = None
         #: When active time was last accrued, per session this process is running.
         self._active_marks: dict[str, datetime] = {}
         # The service's approval expiry sweep, reused so expiry has one implementation.
         self._expiry = AgentService(
-            settings=None, store=store, runner=None, audit=audit, clock=clock
+            settings=None,
+            store=store,
+            runner=None,
+            audit=audit,
+            clock=clock,
+            orchestrator=getattr(services, "orchestrator", None),  # stops a member's jobs
         )
         self._store = store
         self._converse = converse
@@ -285,6 +303,10 @@ class AgentLoop:
             return
         self._active_marks[session_id] = self._clock()
         try:
+            if self._member_of_cancelled_lead(session_id):
+                return  # finally: lease released, slot freed as cancelled
+            if self.team is not None:
+                self.team.on_run_start(session_id)
             self._recover(session_id)
             while self.step(session_id) is StepOutcome.CONTINUE:
                 pass
@@ -298,6 +320,11 @@ class AgentLoop:
                 self._store.release_lease(session_id, holder)
             except Exception:
                 LOGGER.warning("Lease on session %s could not be released", session_id)
+            if self.team is not None:
+                try:
+                    self.team.on_run_end(session_id)  # a team member stopped: free its slot
+                except Exception:
+                    LOGGER.exception("Team hook after the run of %s failed", session_id)
 
     def step(self, session_id: str) -> StepOutcome:
         session = self._store.load(session_id).session
@@ -312,7 +339,11 @@ class AgentLoop:
             return StepOutcome.DONE
         if session.status is not SessionStatus.RUNNING:
             return StepOutcome.PAUSED
+        if self._member_of_cancelled_lead(session_id, session):
+            return StepOutcome.DONE
         if session.pending_tool_use_ids:
+            if untaken_count(session) and self._defer_for_steer(session_id):
+                return StepOutcome.CONTINUE
             return self._process_pending(session_id)
         if _unresolved_jobs(session):
             # Read job states outside the transaction; the watcher may not have run yet.
@@ -333,6 +364,27 @@ class AgentLoop:
             return StepOutcome.CONTINUE
         return self._model_step(session_id, session)
 
+    def _member_of_cancelled_lead(self, session_id: str, session: Session | None = None) -> bool:
+        """True after cancelling a RUNNING team member whose lead is CANCELLED (B3).
+
+        A cancel that failed on this member left it RUNNING. The lead is loaded without any
+        member lock held, then the member is cancelled in its own transaction (never nested).
+        """
+        if self.team is None:
+            return False
+        try:
+            s = session or self._store.load(session_id).session
+            t = s.team
+            if t is None or t.role == "lead" or s.status is not SessionStatus.RUNNING:
+                return False
+            if self._store.load(t.lead_id).session.status is not SessionStatus.CANCELLED:
+                return False
+        except SessionLoadError:
+            return False
+        with self._store.transaction(session_id) as m:
+            if m.status is SessionStatus.RUNNING:
+                self._expiry._apply_cancel(m, m.owner, stop_jobs=True)
+        return True
     # ================================================================== recovery
     def _recover(self, session_id: str) -> None:
         """Resolve calls left ``executing`` by a stopped process.
@@ -500,11 +552,47 @@ class AgentLoop:
         s.jobs_ready = False
 
     # ================================================================== tool uses
+    def _defer_for_steer(self, session_id: str) -> bool:
+        """Do not run queued calls the user has not approved before the model read a steer.
+
+        Each such call gets a ``deferred`` result, so the next model step sees the results and
+        the steer together. Returns False when nothing was deferred.
+        """
+        deferred = False
+        with self._store.transaction(session_id) as s:
+            if s.status is not SessionStatus.RUNNING or not untaken_count(s):
+                return False
+            for call_id in list(s.pending_tool_use_ids):
+                record = _record(s, call_id)
+                if (
+                    record is None
+                    or record.state is not CallState.REQUESTED
+                    or record.approval_id is not None
+                ):
+                    continue
+                error = ToolError(
+                    CODE_DEFERRED,
+                    "Not run: the user sent a new message while you were working. "
+                    "Read it, then ask for this step again if it is still needed.",
+                    {"reason": "deferred_for_steer"},
+                )
+                self._resolve(
+                    s,
+                    record,
+                    self._registry.get(record.tool),
+                    state=CallState.DEFERRED,
+                    error=error,
+                )
+                deferred = True
+        return deferred
+
     def _process_pending(self, session_id: str) -> StepOutcome:
         with self._store.transaction(session_id) as s:
             if s.status is not SessionStatus.RUNNING or not s.pending_tool_use_ids:
                 return StepOutcome.CONTINUE
             action = self._decide_next(s)
+        if self.team is not None:
+            self.team.flush_dirty()  # the ledger goes to S3 only after the session lock is free
         if not isinstance(action, _Execute):
             return action
 
@@ -634,15 +722,22 @@ class AgentLoop:
             return self._approved_or_wait(s, record)
 
         spec = self._registry.get(record.tool)
+        self._team_sync(s)
+
+        # 0. Plan critic: before the worker card, once per team (not counted as a call here).
+        held = self._plan_critic_gate(s, record)
+        if held is not None:
+            return held
 
         # 1. Tool-call limit: the count never passes it (Req 9.2). Not counted as a call.
-        stop = check_before_tool_call(s.counters, s.limits)
+        stop = check_before_tool_call(s.counters, s.limits) or self._team_stop(s)
         if stop is not None:
             return self._refuse(s, record, spec, _limit_error(stop), CallState.REFUSED)
 
         # 2. Count the use and apply the repeated-call rule (Req 9.4).
         counters, repeated = register_call(s.counters, record.args_hash, s.limits)
         s.counters = counters
+        self._team_sync(s)
         if repeated:
             error = ToolError(
                 CODE_REPEATED_CALL,
@@ -661,11 +756,14 @@ class AgentLoop:
             error = ToolError(CODE_INPUT_REJECTED, "The arguments contained sensitive data.")
             return self._refuse(s, record, spec, error, CallState.FAILED)
 
-        # 3. Unknown tool.
+        # 3. Unknown tool, or one this session's role may not use (checked here, at execution,
+        # as well as in the list the model sees): the same answer as for an unknown tool.
+        if spec is not None and not self._tool_allowed(s, spec):
+            spec = None
         if spec is None:
             if record.tool.startswith(RESERVED_PRIVILEGED_PREFIXES):
                 self._audit_rejection(s, record, "tool", "reserved_tool_name")
-            names = sorted(self._registry.names())
+            names = sorted(n for n in self._registry.names() if self._name_allowed(s, n))
             error = ToolError(
                 CODE_UNKNOWN_TOOL,
                 f"The tool {record.tool!r} is not registered.",
@@ -713,7 +811,7 @@ class AgentLoop:
         estimate = self._estimate(s, spec, model)
         record.estimate_usd = estimate.usd
         if spec.tool_class is ToolClass.COSTLY:
-            error = _costly_cap_error(s, estimate.usd)
+            error = self._costly_error(s, record, estimate.usd)
             if error is not None:
                 return self._refuse(s, record, spec, error, CallState.REFUSED)
 
@@ -737,7 +835,7 @@ class AgentLoop:
         decision = gate(
             GateInput(
                 spec=spec,
-                mode=s.mode,
+                mode=self._gate_mode(s),
                 plan_accepted=s.plan is not None,
                 protected=self._protected(s, spec, model),
                 estimate_usd=estimate.usd,
@@ -781,6 +879,8 @@ class AgentLoop:
             message = "The user rejected this call. It was not run."
             if approval.reason:
                 message += f" Reason: {approval.reason}"
+            if ((approval.review or {}).get("plan_critic") or {}).get("held"):
+                message += PLAN_DECLINED_TEXT
             error = ToolError(
                 CODE_APPROVAL_REJECTED, message, {"approval_id": approval.approval_id}
             )
@@ -799,9 +899,8 @@ class AgentLoop:
                 CODE_REFUSED, "Not run: the call has no approval.", {"approval_status": status}
             )
             return self._refuse(s, record, spec, error, CallState.REFUSED)
-        if (
-            approval.approved_hash != record.args_hash
-            or approval.approved_hash != args_hash(record.tool, record.arguments)
+        if approval.approved_hash != record.args_hash or approval.approved_hash != args_hash(
+            record.tool, record.arguments
         ):
             error = ToolError(
                 CODE_APPROVAL_MISMATCH,
@@ -834,7 +933,8 @@ class AgentLoop:
         if refusal is not None:
             return self._refuse(s, record, spec, refusal, CallState.REFUSED)
         if spec.tool_class is ToolClass.COSTLY:
-            error = _costly_cap_error(s, record.estimate_usd)
+            self._team_sync(s)
+            error = self._costly_error(s, record, record.estimate_usd)
             if error is not None:
                 return self._refuse(s, record, spec, error, CallState.REFUSED)
         if spec.flags.upload:
@@ -865,6 +965,13 @@ class AgentLoop:
                     CODE_DUPLICATE_CALL, "Not run: this approved call was already submitted."
                 )
                 return self._refuse(s, record, spec, error, CallState.REFUSED)
+            in_team = self._in_team(s)
+            if in_team:
+                # Reserve against the team's shared caps before anything is written or run
+                # (cap check and charge are one locked step); the member's counters mirror it.
+                reserved = self.team.reserve(s, record.tool, record.args_hash, record.estimate_usd)
+                if reserved is not None:
+                    return self._refuse(s, record, spec, reserved, CallState.REFUSED)
             record.idempotency_key = key
             self._store.put_inflight(
                 s.session_id,
@@ -883,12 +990,14 @@ class AgentLoop:
                 },
             )
             # Counted when the call is committed, so a crash cannot let a cap be passed (Req 9.6).
-            s.counters.costly_tool_calls += 1
-            s.counters.estimated_spend_usd = float(
-                projected_spend(
-                    s.counters.estimated_spend_usd, max(record.estimate_usd or 0.0, 0.0)
+            # A team member's cost was counted once, in the team ledger, by the reservation.
+            if not in_team:
+                s.counters.costly_tool_calls += 1
+                s.counters.estimated_spend_usd = float(
+                    projected_spend(
+                        s.counters.estimated_spend_usd, max(record.estimate_usd or 0.0, 0.0)
+                    )
                 )
-            )
         record.state = CallState.EXECUTING
         record.started_at = now
         s.last_activity_at = now
@@ -1066,6 +1175,7 @@ class AgentLoop:
             services=self._services,
             clock=self._clock,
             inputs=self._inputs,
+            team=self.team,
         )
 
     def _protected(self, s: Session, spec: ToolSpec, model: BaseModel) -> bool:
@@ -1171,6 +1281,8 @@ class AgentLoop:
                 )
             )
             s.jobs_ready = False
+        if self.team is not None and spec.name in TEAM_TOOLS:
+            self.team.apply_result(s, spec.name, output.data)
         if spec.name == SUBMIT_PLAN:
             steps = [str(x) for x in output.data.get("steps", [])]
             s.plan = Plan(steps=[PlanStep(text=t) for t in steps], accepted_at=self._clock())
@@ -1249,10 +1361,26 @@ class AgentLoop:
         """Once the last use of a turn has its result, decide where the session goes."""
         if s.pending_tool_use_ids or s.status is not SessionStatus.RUNNING:
             return StepOutcome.CONTINUE
+        if self._in_team(s) and s.team.role != "lead" and self.team.is_finished(s):
+            # A worker or reviewer ends with its report or its verdicts.
+            self._set_status(s, SessionStatus.COMPLETED, text="Reported to the lead.")
+            return StepOutcome.DONE
+        if self._in_team(s) and s.team.role == "lead":
+            self.team.deliver_critique(s)  # a critic that finished while its call was open
         turn = s.counters.converse_turns
         question = _answered_question(s, turn)
+        if untaken_count(s):
+            return StepOutcome.CONTINUE  # the model reads the steer before the session pauses
         if question is not None:
             self._set_status(s, SessionStatus.WAITING_FOR_USER, text=question)
+            return StepOutcome.PAUSED
+        if (
+            self._in_team(s)
+            and s.team.role == "lead"
+            and any(_turn_has(s, turn, tool) for tool in LEAD_TOOLS)
+            and self.team.lead_pause_decision(s) == "wait"
+        ):
+            self._wait_for_team(s)
             return StepOutcome.PAUSED
         if _unresolved_jobs(s):
             self._set_status(s, SessionStatus.WAITING_FOR_JOB)
@@ -1266,9 +1394,12 @@ class AgentLoop:
 
     # ================================================================== model call
     def _model_step(self, session_id: str, session: Session) -> StepOutcome:
-        if _limit_stop(session) is not None:
+        if self._in_team(session):
+            self.team.peek(session)  # shared costly counts and active time, read-only copy
+        if self._stop_for(session) is not None:
             with self._store.transaction(session_id) as s:
-                stop = _limit_stop(s)
+                self._team_sync(s)
+                stop = self._stop_for(s)
                 if s.status is SessionStatus.RUNNING and stop is not None:
                     self._stop_for_limit(s, stop)
             return StepOutcome.PAUSED
@@ -1277,19 +1408,38 @@ class AgentLoop:
         planning = session.plan is None
         tools = [
             d
-            for d in self._registry.definitions()
+            for d in self._registry.definitions(lambda spec: self._tool_allowed(session, spec))
             if not planning or self._is_control(d.name)
         ]
+        converse = self._client_for(session)
         messages, _ = build_messages(session, self._settings.context_budget_tokens)
+        seen_seq = session.next_seq - 1  # steers up to here are in ``messages``
+        stream: dict[str, Any] = {}
+        publisher: StreamPublisher | None = None
+        if self.live is not None and getattr(converse, "supports_stream", False):
+            member = session.team is not None and session.team.role != "lead"
+            publisher = StreamPublisher(
+                self.live,
+                session.team.lead_id if member else session_id,
+                session.counters.converse_turns + 1,
+                self._scrub(session),
+                agent=session_id if member else "lead",
+            )
+            stream["on_event"] = publisher
         try:
-            turn = self._converse.converse(
-                system=system_prompt(session, self._registry),
+            turn = converse.converse(
+                system=system_prompt(
+                    session, self._registry, allow=lambda spec: self._tool_allowed(session, spec)
+                ),
                 messages=messages,
                 tools=tools,
                 max_tokens=self._settings.max_output_tokens,
+                **stream,
             )
         except ConverseError as exc:
-            category, message, retriable = _classify(exc, self._converse)
+            if publisher is not None:
+                publisher.discard()
+            category, message, retriable = _classify(exc, converse)
             if planning:
                 message = f"Planning failed: {message}"
             with self._store.transaction(session_id) as s:
@@ -1297,17 +1447,26 @@ class AgentLoop:
                     self._fail(s, category, message, retriable=retriable)
             return StepOutcome.DONE
 
+        if publisher is not None:
+            publisher.finish()
         with self._store.transaction(session_id) as s:
             if s.epoch != epoch or s.status is not SessionStatus.RUNNING:
                 LOGGER.info("Model result for session %s discarded (epoch or status)", session_id)
+                if publisher is not None:
+                    publisher.discard()
                 return StepOutcome.PAUSED
-            return self._apply_turn(s, turn)
+            outcome = self._apply_turn(s, turn, seen_seq=seen_seq)
+            place_late(s, seen_seq)
+            return outcome
 
-    def _apply_turn(self, s: Session, turn: ConverseTurn) -> StepOutcome:
+    def _apply_turn(
+        self, s: Session, turn: ConverseTurn, *, seen_seq: int | None = None
+    ) -> StepOutcome:
         self._accrue(s)
         s.counters.converse_turns += 1
         s.counters.input_tokens += max(0, turn.usage.input_tokens)
         s.counters.output_tokens += max(0, turn.usage.output_tokens)
+        self._team_sync(s)
         s.model_id = turn.model_id
         s.last_activity_at = self._clock()
         number = s.counters.converse_turns
@@ -1318,6 +1477,11 @@ class AgentLoop:
             "output_tokens": turn.usage.output_tokens,
             "stop_reason": turn.stop_reason,
         }
+
+        steered_late = False
+        if seen_seq is not None:
+            mark_taken(s, seen_seq, number)
+            steered_late = has_untaken_after(s, seen_seq)
 
         scrub_context = self._scrub(s)
         text = scrub_sensitive(turn.text, scrub_context)
@@ -1343,12 +1507,21 @@ class AgentLoop:
         if text:
             self._add(s, "assistant_text", text=text, data=usage)
 
+        if not turn.tool_uses and steered_late:
+            # A steer arrived while the model wrote its last reply: take another step, not done.
+            return StepOutcome.CONTINUE
+
         if not turn.tool_uses:
+            held = self._team_final_hold(s, number)
+            if held is not None:
+                return held
             results, ledger = self._session_results(s)
-            narration = verify_narration(
-                text, ledger, policy=self._settings.narration_policy
-            )
+            narration = verify_narration(text, ledger, policy=self._settings.narration_policy)
             answer = build_final_answer(narration, results)
+            if self._in_team(s) and s.team.role == "lead":
+                # Unsupported or contradicted claims, and a weak review, are always shown.
+                notes = [scrub_sensitive(n, scrub_context) for n in self.team.notes(s)]
+                answer.notes.extend(notes)
             self._audit_unverified(s, narration)
             s.final_answer = answer
             self._add(s, "final_answer", data=answer.model_dump(mode="json"))
@@ -1413,6 +1586,9 @@ class AgentLoop:
                         experiment_id if isinstance(experiment_id, str) else None,
                     )
                 )
+        if self._in_team(s) and s.team.role == "lead":
+            # The workers' engine results are read-only sources for the lead's final numbers.
+            results.extend(self.team.child_results(s, ledger))
         return results, ledger
 
     def _audit_unverified(self, s: Session, narration: VerifiedNarration) -> None:
@@ -1472,6 +1648,132 @@ class AgentLoop:
         spec = self._registry.get(name)
         return spec is not None and spec.flags.control
 
+    # ================================================================== team
+    def _in_team(self, s: Session) -> bool:
+        return self.team is not None and s.team is not None
+
+    def _team_sync(self, s: Session) -> None:
+        if self._in_team(s):
+            self.team.sync(s)
+
+    def _team_stop(self, s: Session) -> LimitStop | None:
+        return self.team.stop(s) if self._in_team(s) else None
+
+    def _stop_for(self, s: Session) -> LimitStop | None:
+        return _limit_stop(s) or self._team_stop(s)
+
+    def _tool_allowed(self, s: Session, spec: ToolSpec) -> bool:
+        """Role allow-list. With teams off, the team tools do not exist for any session."""
+        if self.team is None:
+            return spec.name not in TEAM_TOOLS
+        return bool(self.team.allows(s, spec))
+
+    def _name_allowed(self, s: Session, name: str) -> bool:
+        spec = self._registry.get(name)
+        return spec is not None and self._tool_allowed(s, spec)
+
+    def _client_for(self, s: Session) -> ConverseClient:
+        """A worker or reviewer may use another model than the lead's."""
+        if self.clients is not None and s.team is not None and s.team.role != "lead":
+            return self.clients.get(s.team.model_id)
+        return self._converse
+
+    def _gate_mode(self, s: Session) -> Mode:
+        """A worker or reviewer is always gated as Supervised: every paid step gets a card."""
+        if s.team is not None and s.team.role != "lead":
+            return Mode.SUPERVISED
+        return s.mode
+
+    def _costly_error(
+        self, s: Session, record: ToolCallRecord, estimate_usd: float | None
+    ) -> ToolError | None:
+        """The cap a costly call would pass: the team's shared caps for a team member."""
+        if self._in_team(s):
+            return self.team.check_costly(s, record.tool, record.args_hash, estimate_usd)
+        return _costly_cap_error(s, estimate_usd)
+
+    def _team_final_hold(self, s: Session, number: int) -> StepOutcome | None:
+        """The lead may not finish before the workers stop and the review has a verdict."""
+        if not self._in_team(s) or s.team.role != "lead":
+            return None
+        gate = self.team.final_gate(s)
+        if gate == "wait":
+            self._wait_for_team(s)
+            return StepOutcome.PAUSED
+        if gate == "review":
+            # Code-driven: the engine asks for the review itself (it still needs a card).
+            self._queue_call(s, "start_review", {}, number)
+            return StepOutcome.CONTINUE
+        if gate == "critic":
+            # Advisory critic: also asked for by code, once, and it also needs a card.
+            self._queue_call(s, "start_critic", {}, number)
+            return StepOutcome.CONTINUE
+        return None
+
+    def _wait_for_team(self, s: Session) -> None:
+        count = self.team.running_members(s)
+        self._set_status(
+            s,
+            SessionStatus.WAITING_FOR_JOB,
+            text=f"Waiting for the team: {count} member(s) still working.",
+        )
+
+    def _plan_critic_gate(self, s: Session, record: ToolCallRecord) -> StepOutcome | None:
+        """Run the plan critic before a ``start_workers`` card; wait for it. None: go on."""
+        spec = self._registry.get(record.tool)
+        if (
+            self.team is None
+            or record.tool != "start_workers"
+            or spec is None
+            or s.plan is None
+            or not self._tool_allowed(s, spec)
+        ):
+            return None
+        try:
+            spec.input_model.model_validate(record.arguments)
+        except PydanticValidationError:
+            return None  # the normal path refuses it
+        step = self.team.plan_critic_step(s)
+        if step == "queue":
+            self._queue_call(
+                s,
+                "start_plan_critic",
+                {"for_call_id": record.tool_call_id},
+                record.turn,
+                front=True,
+            )
+            return StepOutcome.CONTINUE
+        if step == "wait":
+            self._set_status(s, SessionStatus.WAITING_FOR_JOB, text="Waiting for the plan critic.")
+            return StepOutcome.PAUSED
+        return None
+
+    def _queue_call(
+        self,
+        s: Session,
+        tool: str,
+        arguments: dict[str, Any],
+        turn: int,
+        *,
+        front: bool = False,
+    ) -> None:
+        """Queue a call the engine itself asks for, as if the model had (same gate and limits)."""
+        call_id = f"call_{uuid.uuid4().hex[:20]}"
+        spec = self._registry.get(tool)
+        s.tool_calls.append(
+            ToolCallRecord(
+                tool_call_id=call_id,
+                turn=turn,
+                tool=tool,
+                arguments=arguments,
+                args_hash=args_hash(tool, arguments),
+                tool_class=spec.tool_class if spec is not None else None,
+                state=CallState.REQUESTED,
+            )
+        )
+        self._add(s, "tool_call", tool_call_id=call_id, data={"tool": tool, "by": "engine"})
+        s.pending_tool_use_ids = [call_id, *s.pending_tool_use_ids] if front else [call_id]
+
     # ================================================================== helpers
     def _add(self, s: Session, kind: str, **kwargs: Any) -> TranscriptEntry:
         entry = TranscriptEntry(seq=s.next_seq, at=self._clock(), kind=kind, **kwargs)  # type: ignore[arg-type]
@@ -1490,6 +1792,7 @@ class AgentLoop:
         now = self._clock()
         s.counters = accrue_active(s.counters, s.status, (now - mark).total_seconds())
         self._active_marks[s.session_id] = now
+        self._team_sync(s)
 
     def _set_status(self, s: Session, status: SessionStatus, *, text: str | None = None) -> None:
         if s.status is status:

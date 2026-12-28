@@ -372,6 +372,97 @@ class CompactionInfo(_Strict):
     compacted_at: UtcDatetime | None = None
 
 
+class TeamClaim(_Strict):
+    """One claim a worker makes, with the tool calls (of its own) that it rests on."""
+
+    claim_id: str = Field(min_length=1, max_length=40)
+    text: str = Field(min_length=1, max_length=500)
+    call_ids: list[str] = Field(default_factory=list, max_length=10)
+    #: Numbers in ``text`` the engine could not match to the worker's results (set by code).
+    unverified_numbers: list[str] = Field(default_factory=list)
+
+
+class TeamReport(_Strict):
+    summary: str = Field(max_length=1000)
+    claims: list[TeamClaim] = Field(default_factory=list, max_length=12)
+
+
+class TeamVerdict(_Strict):
+    worker_id: str
+    claim_id: str
+    verdict: Literal["supported", "unsupported", "contradicted"]
+    evidence_call_id: str | None = None
+
+
+CritiqueItemName = Literal[
+    "leakage",
+    "baseline",
+    "split",
+    "metric",
+    "fair_comparison",
+    "unverified_numbers",
+    # Plan stage (additive): the plan critic reads the lead's plan before workers start.
+    "leakage_risk",
+    "baseline_planned",
+]
+
+
+class CritiqueItem(_Strict):
+    """The critic's answer for one fixed checklist item."""
+
+    item: CritiqueItemName
+    verdict: Literal["ok", "concern", "no_evidence"]
+    note: str = Field(default="", max_length=300)
+    evidence_call_id: str | None = None
+    #: Numbers in ``note`` that no engine result contains (set by code, never by the critic).
+    unverified_numbers: list[str] = Field(default_factory=list)
+
+
+class TeamCritique(_Strict):
+    """The critic's advisory result. It never blocks, approves or changes anything."""
+
+    items: list[CritiqueItem] = Field(default_factory=list, max_length=6)
+    strongest_objection: str = Field(default="", max_length=500)
+    would_change_pick: Literal["yes", "no", "unsure"] = "unsure"
+    objection_unverified_numbers: list[str] = Field(default_factory=list)
+
+
+class TeamInfo(_Strict):
+    """Team data of a lead, a worker, a reviewer or a critic (additive; absent on a plain session).
+
+    Rollback note: ``Session`` forbids extra fields, so code from before this field cannot read
+    a session that has it.
+    """
+
+    role: Literal["lead", "worker", "reviewer", "critic"]
+    lead_id: str  # the lead's own id on the lead
+    label: str = Field(max_length=60)
+    model_id: str = ""
+    brief: str = Field(default="", max_length=1000)
+    children: list[str] = Field(default_factory=list)  # lead: workers, then the reviewer
+    reviews: list[str] = Field(default_factory=list)  # reviewer: the workers it checks
+    report: TeamReport | None = None  # worker
+    verdicts: list[TeamVerdict] = Field(default_factory=list)  # reviewer, copied to the lead
+    review_state: Literal["none", "running", "done", "failed"] = "none"  # lead
+    same_model: bool = False  # lead and reviewer: no other model family was available
+    #: Reviewer only: scrubbed model views of the reviewed workers' calls, by worker id.
+    packet: dict[str, Any] = Field(default_factory=dict)
+    #: Critic (advisory): lead state, copied result, and the packet only the critic reads.
+    critic_state: Literal["none", "running", "done", "failed"] = "none"  # lead
+    critic_same_model: bool = False  # lead and critic: no other model family was available
+    critique: TeamCritique | None = None  # critic, copied to the lead
+    critique_delivered: bool = False  # lead: the critique was added to its transcript
+    #: The lead was parked ``waiting_for_user`` because the team finished (``resume`` continues).
+    wake_pending: bool = False
+    #: Plan critic (additive). Critic member: ``plan`` reads the plan before workers start.
+    critic_stage: Literal["end", "plan"] = "end"
+    #: Lead: the plan critic's state, its id (it is also in ``children``), and its result.
+    plan_critic_state: Literal["none", "running", "done", "failed"] = "none"
+    plan_critic_id: str | None = None
+    plan_critic_same_model: bool = False
+    plan_critique: TeamCritique | None = None
+
+
 class Session(_Strict):
     schema_version: str = SCHEMA_VERSION
     session_id: str
@@ -409,6 +500,7 @@ class Session(_Strict):
     final_answer: FinalAnswer | None = None
     compaction: CompactionInfo | None = None
     lease: Lease | None = None
+    team: TeamInfo | None = None
 
 
 class SessionSummary(_Strict):
@@ -422,6 +514,8 @@ class SessionSummary(_Strict):
     experiment_ids: list[str]
     last_activity_at: UtcDatetime
     created_at: UtcDatetime
+    #: ``None`` for a plain session; lists hide ``worker``, ``reviewer`` and ``critic`` sessions.
+    team_role: str | None = None
 
 
 class AgentAuditRecord(_Strict):

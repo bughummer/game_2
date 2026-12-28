@@ -113,6 +113,8 @@ button.as-danger { color: var(--danger); border-color: var(--danger); }
 .as-entry.user .as-body { padding: 8px 12px; border-radius: var(--radius); background: var(--signal-weak); }
 .as-entry.assistant .as-body { padding: 8px 12px; border-radius: var(--radius); border-left: 3px solid var(--llm); background: var(--llm-weak); color: #3b2d73; }
 .as-entry.assistant .as-who { color: var(--llm); }
+.as-entry.as-live .as-body { opacity: 0.85; border-left-style: dashed; }
+.as-steer-state { text-transform: none; letter-spacing: 0; font-weight: 400; color: var(--ink-soft); }
 .as-entry.tool summary { cursor: pointer; color: var(--ink-soft); }
 .as-entry.tool details[open] summary { margin-bottom: 6px; }
 .as-entry.error .as-body { color: var(--danger); }
@@ -198,3 +200,30 @@ button.as-danger { color: var(--danger); border-color: var(--danger); }
 .as-entry.attention .as-line { color: var(--warn); font-weight: 600; }
 .as-details { margin-top: 4px; }
 .as-details > summary { cursor: pointer; font-size: 12px; }
+
+/* team lanes: one card per agent above the transcript */
+.as-lanes { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; margin-top: 10px; }
+.as-lane {
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius);
+  background: var(--panel);
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+}
+.as-lane:hover { border-color: var(--line); }
+.as-lane.is-selected { border-color: var(--accent, var(--ink)); box-shadow: 0 0 0 1px var(--accent, var(--ink)); }
+.as-lane-head { display: flex; align-items: center; gap: 8px; }
+.as-lane-row { font-size: 13px; }
+.as-lane-draft { min-height: 1.2em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--violet, var(--ink-soft)); }
+.as-dot { width: 10px; height: 10px; border-radius: 50%; flex: none; background: var(--ink-soft); }
+.as-dot-run { background: var(--accent, #2f5bd6); }
+.as-dot-wait { background: #c98a00; }
+.as-dot-ok { background: #2e8b57; }
+.as-dot-fail { background: var(--danger); }
+.as-concern td { background: color-mix(in srgb, var(--bad, #c0392b) 10%, transparent); }

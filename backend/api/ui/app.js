@@ -98,7 +98,82 @@ function renderRail() {
 function go(step) {
   state.step = step;
   renderRail();
+  renderExperimentBar();
   VIEWS[STEPS[step].key]();
+}
+
+// --- the open experiment: stop its jobs, or delete it -------------------------------------
+// Both ask first. Stop ends every running SageMaker job of the experiment (EDA, training and
+// side jobs) and keeps the experiment. Delete stops them too, then removes the experiment from
+// the platform; its files stay in S3.
+function renderExperimentBar() {
+  let bar = document.getElementById("exp-bar");
+  if (!bar) {
+    bar = el("div", { id: "exp-bar", class: "exp-bar" });
+    view().before(bar);
+  }
+  if (!state.experimentId) {
+    bar.hidden = true;
+    return bar.replaceChildren();
+  }
+  const id = state.experimentId;
+  const status = state.record && state.record.status;
+  bar.hidden = false;
+  bar.replaceChildren(
+    el("span", { class: "hint" }, "Experiment "),
+    el("span", { class: "val" }, id),
+    status ? el("span", { class: "hint" }, ` · ${String(status).replace(/_/g, " ")}`) : null,
+    el("div", { class: "spacer" }),
+    el(
+      "button",
+      {
+        class: "ghost",
+        title: "Stop every running SageMaker job of this experiment",
+        onclick: () =>
+          guard(async () => {
+            if (!window.confirm(`Stop every running SageMaker job of ${id}?\n\nThe experiment is kept. Stopped jobs cannot be resumed; you can start them again.`)) return;
+            const r = await api.post(`/experiments/${id}/stop`);
+            const n = (r.stopped_executions || []).length;
+            toast(n ? `Stopping ${n} running run(s). SageMaker confirms within a minute.` : "Nothing was running.");
+            await refreshRecord();
+          }),
+      },
+      "Stop jobs"
+    ),
+    el(
+      "button",
+      {
+        class: "ghost danger",
+        title: "Stop its jobs and delete this experiment",
+        onclick: () =>
+          guard(async () => {
+            const typed = window.prompt(
+              `Delete ${id}?\n\nIts running jobs are stopped first. The experiment leaves the platform; its files stay in S3.\n\nType the experiment id to confirm:`
+            );
+            if (typed === null) return;
+            if (typed.trim() !== id) return toast("The id did not match. Nothing was deleted.", true);
+            const r = await api.call("DELETE", `/experiments/${id}`);
+            const n = (r.stopped_executions || []).length;
+            toast(`Deleted ${id}${n ? `; stopped ${n} running run(s)` : ""}.`);
+            state.experimentId = null;
+            state.record = null;
+            go(0);
+          }),
+      },
+      "Delete"
+    )
+  );
+  return bar;
+}
+
+async function refreshRecord() {
+  if (!state.experimentId) return;
+  try {
+    state.record = await api.get(`/experiments/${state.experimentId}`);
+  } catch (err) {
+    /* the bar keeps the last known status */
+  }
+  renderExperimentBar();
 }
 
 const view = () => document.getElementById("view");

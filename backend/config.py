@@ -8,6 +8,7 @@ Budget defaults are placeholders until the owner supplies real ceilings (design 
 and the instance ceiling likewise (Q2).
 """
 
+import re
 from decimal import Decimal
 from pathlib import Path
 
@@ -187,8 +188,63 @@ class Settings(BaseSettings):
     agent_watch_interval_seconds: int = 15
     agent_lease_seconds: int = 300
     agent_max_concurrent_sessions: int = 4
+    #: Stream the model reply (Bedrock ConverseStream) and push it to the chat page over SSE.
+    #: Needs ``bedrock:InvokeModelWithResponseStream``. False keeps the 1 s poll only.
+    agent_stream: bool = True
+    #: Open SSE connections per process; over the cap the page keeps polling.
+    agent_stream_max_clients: int = 8
     agent_autopilot_allowed: bool = True
+    #: A lead session may start 2-3 worker agents and then a reviewer (needs the agent enabled).
+    agent_team_enabled: bool = False
+    #: Most workers one lead may start.
+    agent_team_max_workers: int = 3
+    #: Comma list of Bedrock model ids the team may use, one per model family. Empty: the
+    #: agent model for every member. At most ``MAX_TEAM_MODEL_IDS`` ids.
+    agent_team_model_ids: str = ""
+    #: Per-role models. Empty keeps the default pick. Lead: replaces the agent model for the
+    #: lead session. Workers: comma list (at most ``MAX_TEAM_MODEL_IDS``) used instead of
+    #: ``agent_team_model_ids``. Reviewer and critic: one model id each.
+    agent_lead_model_id: str = ""
+    agent_worker_model_ids: str = ""
+    agent_reviewer_model_id: str = ""
+    agent_critic_model_id: str = ""
+    #: False (default): when the workers finish, the lead waits for the user (the server never
+    #: resumes a session on its own). True: the lead is started again by the server.
+    agent_team_auto_wake: bool = False
+    #: A critic argues against the lead's pick before the final answer (advisory only; it needs
+    #: `agent_team_enabled` and an approval card). Set false to turn it off.
+    agent_team_critic: bool = True
+    #: A plan critic reads the lead's start_workers plan before the worker card and may HOLD it
+    #: until the owner approves (every mode). Acts only with `agent_team_enabled` and
+    #: `agent_team_critic`. Default off.
+    agent_team_plan_critic: bool = False
+    #: Most team members running at once. The runner pool is shared by every user, so a team
+    #: keeps at least one thread free (checked against ``agent_max_concurrent_sessions``).
+    agent_team_max_active_agents: int = 2
     agent_api_url: str = "http://localhost:8000"
+
+    #: Pipeline triggers (docs/pipeline_trigger_design.md). Off by default; nothing is created in
+    #: AWS and no trigger route exists yet. The ARNs are of roles an admin creates.
+    triggers_enabled: bool = False
+    trigger_events_role_arn: str = ""
+    trigger_machine_role_arn: str = ""
+    trigger_dlq_arn: str = ""
+    trigger_max_per_owner: int = Field(default=5, ge=1, le=50)
+    trigger_default_files_per_day: int = Field(default=20, ge=1, le=1000)
+    trigger_default_max_file_mb: int = Field(default=500, ge=1, le=5000)
+    trigger_default_max_concurrent: int = Field(default=2, ge=1, le=10)
+    #: Consecutive failed runs after which the watchdog pauses a trigger.
+    trigger_fail_pause_after: int = Field(default=3, ge=1, le=100)
+
+    @property
+    def agent_team_model_id_list(self) -> list[str]:
+        """``agent_team_model_ids`` parsed: trimmed, de-duplicated, at most six."""
+        return _parse_model_ids(self.agent_team_model_ids)
+
+    @property
+    def agent_worker_model_id_list(self) -> list[str]:
+        """``agent_worker_model_ids`` parsed like ``agent_team_model_id_list``."""
+        return _parse_model_ids(self.agent_worker_model_ids)
 
     @property
     def effective_agent_model_id(self) -> str:
@@ -269,6 +325,68 @@ class Settings(BaseSettings):
         if self.enforce_budget and not self.price_table_path.is_file():
             found.append(f"price table not found: {self.price_table_path}")
         found.extend(self._agent_problems())
+        found.extend(self._trigger_problems())
+        return found
+
+    def _trigger_problems(self) -> list[str]:
+        """Trigger settings: ARN shapes when given, and all three ARNs when triggers are on."""
+        found: list[str] = []
+        arns = (
+            ("ML_FACTORY_TRIGGER_EVENTS_ROLE_ARN", self.trigger_events_role_arn, "arn:aws:iam::"),
+            ("ML_FACTORY_TRIGGER_MACHINE_ROLE_ARN", self.trigger_machine_role_arn, "arn:aws:iam::"),
+            ("ML_FACTORY_TRIGGER_DLQ_ARN", self.trigger_dlq_arn, "arn:aws:sqs:"),
+        )
+        for name, value, start in arns:
+            if self.triggers_enabled and not value:
+                found.append(f"{name} is required when triggers are enabled")
+            elif value and not value.startswith(start):
+                found.append(f"{name} must be an ARN starting {start}")
+        return found
+
+    def _team_problems(self) -> list[str]:
+        found: list[str] = []
+        if not self.agent_team_enabled:
+            return found
+        parts = [p.strip() for p in self.agent_team_model_ids.split(",") if p.strip()]
+        if len(set(parts)) > MAX_TEAM_MODEL_IDS:
+            found.append(
+                f"ML_FACTORY_AGENT_TEAM_MODEL_IDS lists more than {MAX_TEAM_MODEL_IDS} model ids"
+            )
+        for part in parts:
+            if not _TEAM_MODEL_ID.match(part):
+                found.append("ML_FACTORY_AGENT_TEAM_MODEL_IDS has a model id that is not valid")
+                break
+        spare = max(1, self.agent_max_concurrent_sessions - 1)
+        if self.agent_team_max_workers > spare:
+            found.append(
+                "ML_FACTORY_AGENT_TEAM_MAX_WORKERS must leave one runner thread free "
+                "(at most ML_FACTORY_AGENT_MAX_CONCURRENT_SESSIONS minus 1)"
+            )
+        if self.agent_team_max_active_agents > spare:
+            found.append(
+                "ML_FACTORY_AGENT_TEAM_MAX_ACTIVE_AGENTS must leave one runner thread free "
+                "(at most ML_FACTORY_AGENT_MAX_CONCURRENT_SESSIONS minus 1)"
+            )
+        return found
+
+    def _role_model_problems(self) -> list[str]:
+        """Per-role model ids: format and count only (the values are never echoed)."""
+        found: list[str] = []
+        parts = [p.strip() for p in self.agent_worker_model_ids.split(",") if p.strip()]
+        if len(set(parts)) > MAX_TEAM_MODEL_IDS:
+            found.append(
+                f"ML_FACTORY_AGENT_WORKER_MODEL_IDS lists more than {MAX_TEAM_MODEL_IDS} model ids"
+            )
+        if any(not _TEAM_MODEL_ID.match(p) for p in parts):
+            found.append("ML_FACTORY_AGENT_WORKER_MODEL_IDS has a model id that is not valid")
+        singles = (
+            ("ML_FACTORY_AGENT_LEAD_MODEL_ID", self.agent_lead_model_id),
+            ("ML_FACTORY_AGENT_REVIEWER_MODEL_ID", self.agent_reviewer_model_id),
+            ("ML_FACTORY_AGENT_CRITIC_MODEL_ID", self.agent_critic_model_id),
+        )
+        for name, value in singles:
+            if value.strip() and not _TEAM_MODEL_ID.match(value.strip()):
+                found.append(f"{name} is not a valid model id")
         return found
 
     def _agent_problems(self) -> list[str]:
@@ -290,6 +408,8 @@ class Settings(BaseSettings):
                 "ML_FACTORY_AGENT_LIMIT_MAX_ESTIMATED_SPEND_USD must be greater than 0 "
                 f"(got {spend})"
             )
+        found.extend(self._team_problems())
+        found.extend(self._role_model_problems())
         if self.agent_enabled:
             model_id = self.effective_agent_model_id
             if not model_id:
@@ -302,6 +422,20 @@ class Settings(BaseSettings):
                 if mismatch:
                     found.append(mismatch)
         return found
+
+
+MAX_TEAM_MODEL_IDS = 6
+_TEAM_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{2,199}$")
+
+
+def _parse_model_ids(raw: str) -> list[str]:
+    """Trimmed, de-duplicated comma list, at most ``MAX_TEAM_MODEL_IDS``."""
+    found: list[str] = []
+    for part in raw.split(","):
+        item = part.strip()
+        if item and item not in found:
+            found.append(item)
+    return found[:MAX_TEAM_MODEL_IDS]
 
 
 #: (field, low, high) inclusive ranges checked by ``Settings._agent_problems``.
@@ -319,6 +453,9 @@ _AGENT_RANGES: tuple[tuple[str, float, float], ...] = (
     ("agent_watch_interval_seconds", 1, 60),
     ("agent_lease_seconds", 30, 3600),
     ("agent_max_concurrent_sessions", 1, 64),
+    ("agent_stream_max_clients", 1, 16),
+    ("agent_team_max_workers", 2, 4),
+    ("agent_team_max_active_agents", 1, 8),
 )
 _AGENT_POSITIVE_INTS: tuple[str, ...] = (
     "agent_limit_max_converse_turns",

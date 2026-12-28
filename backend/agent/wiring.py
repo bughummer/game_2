@@ -27,10 +27,12 @@ from backend.agent.converse import (
 from backend.agent.estimate import CostEstimator
 from backend.agent.execute import ToolExecutor
 from backend.agent.inputs import ToolInputs
+from backend.agent.live import LiveBus
 from backend.agent.loop import AgentLoop, LoopSettings
 from backend.agent.runner import ThreadAgentRunner
 from backend.agent.service import AgentService
 from backend.agent.store import SessionStore
+from backend.agent.team import ConverseClientPool, TeamService, TeamSettings
 from backend.agent.watcher import AgentJobWatcher
 from backend.audit import AuditLog
 from backend.auth import Authorizer
@@ -75,7 +77,8 @@ def default_converse_client(settings: Any) -> ConverseClient:
     """A lazily connecting Bedrock client when enabled, otherwise a client that refuses."""
     if not settings.agent_enabled:
         return UnavailableConverseClient()
-    return BedrockConverseClient.from_settings(settings)
+    lead_model = str(getattr(settings, "agent_lead_model_id", "") or "").strip()
+    return BedrockConverseClient.from_settings(settings, model_id=lead_model or None)
 
 
 def build_agent_service(
@@ -152,4 +155,27 @@ def build_agent_service(
         services=services,
     )
     service.watcher = watcher  # type: ignore[attr-defined]
+    if getattr(settings, "agent_team_enabled", False):
+        team = TeamService(
+            store=sessions,
+            registry=registry,
+            settings=TeamSettings.from_settings(settings),
+            audit=audit,
+            runner=runner,
+            clock=now,
+        )
+        factory = None
+        if converse_client is None and settings.agent_enabled:
+
+            def factory(model_id: str) -> ConverseClient:
+                return BedrockConverseClient.from_settings(settings, model_id=model_id)
+
+        loop.team = team
+        loop.clients = ConverseClientPool(converse, factory)
+        executor.team = team
+        service.team = team
+    if getattr(settings, "agent_stream", False):
+        service.live = LiveBus()  # type: ignore[attr-defined]
+        loop.live = service.live  # type: ignore[attr-defined]
+        sessions.on_commit = service.live.commit  # type: ignore[attr-defined]
     return service

@@ -30,6 +30,7 @@ from backend.agent.converse import (
     ToolUseBlock,
 )
 from backend.agent.results import _ledger, envelope
+from backend.agent.steer import frame_steer, is_steer, sort_key
 from ml_engine.contracts.agent import (
     CompactionInfo,
     Session,
@@ -49,6 +50,22 @@ class _Part:
     role: str
     blocks: list[Block]
     entries: list[TranscriptEntry] = field(default_factory=list)
+
+
+#: ``data.reason`` of the transcript error the loop records when a reply hits the output limit.
+MAX_TOKENS_REASON = "max_tokens"
+
+
+def cut_off_notice(limit: object) -> str:
+    """What the model is told after its reply was cut off at the output token limit."""
+    size = f" of {limit} tokens" if isinstance(limit, int) and limit > 0 else ""
+    return (
+        f"[platform notice] Your previous reply hit the output limit{size} and was discarded; "
+        "none of its tool calls ran. Make the next reply much shorter. Never put hundreds of "
+        "names in one tool argument: to drop a few columns call decide_features with "
+        "exclude_features, and read wide tables in pages (limit, offset, compact). Keep any "
+        "text to a few short paragraphs."
+    )
 
 
 def _append(
@@ -137,7 +154,9 @@ def _summary_text(
         elif entry.kind == "tool_result":
             calls[call_id] = entry
         elif entry.kind == "user_message" and entry.text:
-            lines.append(f"user: {entry.text[:_USER_TEXT_CHARS]}")
+            # A steer is short guidance the model must keep word for word.
+            text = entry.text if is_steer(entry) else entry.text[:_USER_TEXT_CHARS]
+            lines.append(f"user: {text}")
         elif entry.kind == "job_update":
             state = entry.data.get("state", "")
             pairs = [
@@ -189,9 +208,20 @@ def build_messages(
     parts: list[_Part] = []
     _append(parts, "user", TextBlock(session.goal))
     goal_skipped = False
+    # A steer that lands between a tool call and its result is held until the results are in:
+    # Bedrock needs every tool result first in the user message that follows a tool use.
+    open_calls: set[str] = set()
+    held: list[TranscriptEntry] = []
 
-    for entry in sorted(session.transcript, key=lambda e: e.seq):
+    for entry in sorted(session.transcript, key=sort_key):
         kind = entry.kind
+        if is_steer(entry):
+            if entry.text:
+                if open_calls:
+                    held.append(entry)
+                else:
+                    _append(parts, "user", TextBlock(frame_steer(entry.text)), entry)
+            continue
         if kind == "user_message":
             text = entry.text or ""
             if not goal_skipped and text == session.goal:
@@ -206,6 +236,7 @@ def build_messages(
         elif kind == "tool_call":
             record = records.get(entry.tool_call_id or "")
             if record is not None:
+                open_calls.add(record.tool_call_id)
                 _append(
                     parts,
                     "assistant",
@@ -220,6 +251,11 @@ def build_messages(
                 ToolResultBlock(call_id, _result_content(entry, records.get(call_id))),
                 entry,
             )
+            open_calls.discard(call_id)
+            if not open_calls:
+                for steer in held:
+                    _append(parts, "user", TextBlock(frame_steer(steer.text or "")), steer)
+                held.clear()
         elif kind == "job_update":
             body = dict(entry.data)
             if entry.text:
@@ -232,7 +268,12 @@ def build_messages(
                 TextBlock(json.dumps(wrapped, ensure_ascii=False, sort_keys=True)),
                 entry,
             )
-        # plan, approvals, status, mode, limit_stop, error, final_answer: not sent to the model.
+        elif kind == "error" and entry.data.get("reason") == MAX_TOKENS_REASON:
+            # Without this the retry sees the same context and writes the same over-long reply.
+            # A fixed platform text, never the user's or the model's words.
+            limit = entry.data.get("output_tokens")
+            _append(parts, "user", TextBlock(cut_off_notice(limit)), entry)
+        # plan, approvals, status, mode, limit_stop, other errors, final_answer: not sent.
 
     info = session.compaction or CompactionInfo()
     if _estimate_tokens(parts, session) > budget_tokens:

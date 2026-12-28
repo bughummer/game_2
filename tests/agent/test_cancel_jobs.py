@@ -56,10 +56,20 @@ def _waiting_on_jobs() -> Harness:
     return h
 
 
-def test_cancel_by_default_leaves_jobs_running():
+def test_cancel_by_default_stops_the_running_jobs():
     h = _waiting_on_jobs()
     service, orchestrator, audit = _service(h)
     view = service.cancel(ALICE, SID)
+    assert view.status is SessionStatus.CANCELLED
+    assert orchestrator.stopped == ["exec-1", "exec-2"]
+    cancelled = next(r for r in audit.records if r.event_type == "cancelled")
+    assert cancelled.detail["stop_jobs"] == "true"
+
+
+def test_cancel_with_keep_jobs_leaves_them_running():
+    h = _waiting_on_jobs()
+    service, orchestrator, audit = _service(h)
+    view = service.cancel(ALICE, SID, stop_jobs=False)
     assert view.status is SessionStatus.CANCELLED
     assert orchestrator.stopped == []
     assert [j.execution_id for j in view.running_jobs] == ["exec-1", "exec-2"]
@@ -106,8 +116,9 @@ def test_get_session_refreshes_jobs_and_shows_jobs_ready():
 def test_rejecting_a_later_precreated_request_keeps_request_order():
     first = ("tu-1", "start_training", {"experiment_id": EXP})
     second = ("tu-2", "start_training", {"experiment_id": EXP})
-    h = Harness([tool_turn(PLAN), tool_turn(first, second), text_turn("Done.")],
-                mode=Mode.SUPERVISED)
+    h = Harness(
+        [tool_turn(PLAN), tool_turn(first, second), text_turn("Done.")], mode=Mode.SUPERVISED
+    )
     h.run()
     s = h.session
     assert s.status is SessionStatus.WAITING_FOR_APPROVAL
@@ -139,8 +150,9 @@ def test_rejecting_a_later_precreated_request_keeps_request_order():
 def test_rejected_precreated_request_never_runs_after_switching_to_autopilot():
     first = ("tu-1", "start_training", {"experiment_id": EXP})
     second = ("tu-2", "start_training", {"experiment_id": EXP})
-    h = Harness([tool_turn(PLAN), tool_turn(first, second), text_turn("Done.")],
-                mode=Mode.SUPERVISED)
+    h = Harness(
+        [tool_turn(PLAN), tool_turn(first, second), text_turn("Done.")], mode=Mode.SUPERVISED
+    )
     h.run()
     s = h.session
     ap1, ap2 = (_call(s, c).approval_id for c in ("tu-1", "tu-2"))
@@ -191,4 +203,6 @@ def test_cancel_with_mixed_job_states(finished, stop):
     service.cancel(ALICE, SID, stop_jobs=stop)
     assert h.run().status is SessionStatus.CANCELLED
     assert h.calls == 1
-    assert orchestrator.stopped == [job for job, done in zip(ids, finished, strict=True) if stop and not done]
+    assert orchestrator.stopped == [
+        job for job, done in zip(ids, finished, strict=True) if stop and not done
+    ]

@@ -209,4 +209,17 @@ def test_every_registered_tool_belongs_to_a_stage_except_the_control_tools():
 
     staged = {tool for _, tools in STAGES for tool in tools}
     unstaged = set(catalogue.build_registry(SimpleNamespace()).names()) - staged
-    assert unstaged == {"submit_plan", "ask_user", "get_execution_status"}
+    control = {"submit_plan", "ask_user", "get_execution_status"}
+    team = {  # live-team tools: the lead's team steps and the members' evidence and submissions
+        "start_workers",
+        "start_review",
+        "start_critic",
+        "start_plan_critic",
+        "submit_report",
+        "submit_review",
+        "submit_critique",
+        "get_worker_reports",
+        "get_review_evidence",
+        "get_critic_evidence",
+    }
+    assert unstaged == control | team

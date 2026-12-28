@@ -42,7 +42,10 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--max-spend", type=float)
     c = sub.add_parser("cancel")
     c.add_argument("session_id")
-    c.add_argument("--stop-jobs", action="store_true")
+    # Running jobs are stopped by default; --keep-jobs lets them finish. --stop-jobs is kept
+    # so older scripts still work.
+    c.add_argument("--stop-jobs", action="store_true", help="stop running jobs (the default)")
+    c.add_argument("--keep-jobs", action="store_true", help="let running jobs finish")
     c = sub.add_parser("audit")
     c.add_argument("session_id")
     c = sub.add_parser("watch")
@@ -68,11 +71,18 @@ def _approval_hash(approval: dict[str, Any]) -> str:
     return approval.get("edited_hash") or approval["args_hash"]
 
 
-def _decide(t: Any, sid: str, approval: dict[str, Any], decision: str,
-            edited: dict[str, Any] | None = None) -> dict[str, Any]:
-    return t.request("POST", f"/agent/sessions/{sid}/approvals/{approval['approval_id']}", {
-        "decision": decision, "args_hash": _approval_hash(approval), "edited_args": edited,
-    })
+def _decide(
+    t: Any, sid: str, approval: dict[str, Any], decision: str, edited: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    return t.request(
+        "POST",
+        f"/agent/sessions/{sid}/approvals/{approval['approval_id']}",
+        {
+            "decision": decision,
+            "args_hash": _approval_hash(approval),
+            "edited_args": edited,
+        },
+    )
 
 
 def _interactive_decision(t: Any, sid: str, approval: dict[str, Any]) -> dict[str, Any] | None:
@@ -90,8 +100,15 @@ def _interactive_decision(t: Any, sid: str, approval: dict[str, Any]) -> dict[st
     return None
 
 
-def _stream(t: Any, sid: str, *, poll: float, watch: bool, interval: int,
-            initial: dict[str, Any] | None = None) -> int:
+def _stream(
+    t: Any,
+    sid: str,
+    *,
+    poll: float,
+    watch: bool,
+    interval: int,
+    initial: dict[str, Any] | None = None,
+) -> int:
     seq = 0
     shown: set[str] = set()
     view = initial
@@ -164,8 +181,12 @@ def _run(args: argparse.Namespace) -> int:
     from backend.config import Settings
 
     settings = Settings()
-    t = InProcessTransport(settings) if args.in_process else HttpTransport(
-        args.api_url or settings.agent_api_url, args.user or settings.dev_identity
+    t = (
+        InProcessTransport(settings)
+        if args.in_process
+        else HttpTransport(
+            args.api_url or settings.agent_api_url, args.user or settings.dev_identity
+        )
     )
     try:
         if args.command == "list":
@@ -177,24 +198,42 @@ def _run(args: argparse.Namespace) -> int:
             approval = _get_approval(t, args.session_id, args.approval_id)
             edited = None
             if args.command == "edit":
-                raw = (Path(args.arguments[1:]).read_text(encoding="utf-8")
-                       if args.arguments.startswith("@") else args.arguments)
+                raw = (
+                    Path(args.arguments[1:]).read_text(encoding="utf-8")
+                    if args.arguments.startswith("@")
+                    else args.arguments
+                )
                 edited = json.loads(raw)
                 if not isinstance(edited, dict):
                     raise ValueError("Edited arguments must be a JSON object")
             view = _decide(t, args.session_id, approval, args.command, edited)
-            return _stream(t, args.session_id, poll=settings.agent_cli_poll_seconds,
-                           watch=False, interval=args.interval, initial=view)
+            return _stream(
+                t,
+                args.session_id,
+                poll=settings.agent_cli_poll_seconds,
+                watch=False,
+                interval=args.interval,
+                initial=view,
+            )
         if args.command == "mode":
-            view = t.request("POST", f"/agent/sessions/{args.session_id}/mode", {
-                "mode": args.mode, "max_estimated_spend_usd": args.max_spend,
-            })
+            view = t.request(
+                "POST",
+                f"/agent/sessions/{args.session_id}/mode",
+                {
+                    "mode": args.mode,
+                    "max_estimated_spend_usd": args.max_spend,
+                },
+            )
             print(render_mode(view))
             return 0
         if args.command == "cancel":
-            stop = args.stop_jobs
-            if not stop and sys.stdin.isatty():
-                stop = input("Stop running jobs too? [y/N] ").strip().lower() == "y"
+            if args.keep_jobs and args.stop_jobs:
+                print("Use --stop-jobs or --keep-jobs, not both.", file=sys.stderr)
+                return 2
+            stop = not args.keep_jobs
+            if not args.keep_jobs and not args.stop_jobs and sys.stdin.isatty():
+                answer = input("Stop running jobs too? [Y/n] ").strip().lower()
+                stop = answer not in {"n", "no"}
             view = t.request(
                 "POST", f"/agent/sessions/{args.session_id}/cancel", {"stop_jobs": stop}
             )
@@ -213,7 +252,8 @@ def _run(args: argparse.Namespace) -> int:
                 _upload(t, args.session_id, args.path)
             else:
                 t.request(
-                    "POST", f"/agent/sessions/{args.session_id}/local-files",
+                    "POST",
+                    f"/agent/sessions/{args.session_id}/local-files",
                     {"files": candidates.files},
                 )
             return 0
@@ -229,8 +269,9 @@ def _run(args: argparse.Namespace) -> int:
                 sid = view["session_id"]
                 print(sid, flush=True)
             watch = args.watch
-        return _stream(t, sid, poll=settings.agent_cli_poll_seconds,
-                       watch=watch, interval=args.interval)
+        return _stream(
+            t, sid, poll=settings.agent_cli_poll_seconds, watch=watch, interval=args.interval
+        )
     finally:
         if hasattr(t, "close"):
             t.close()
@@ -243,8 +284,9 @@ def main(argv: list[str] | None = None) -> int:
     # A bare goal or session id is the common form; argparse uses an internal `run` command.
     if not any(arg in commands for arg in raw):
         for i, arg in enumerate(raw):
-            if not arg.startswith("-") and (i == 0 or raw[i - 1] not in
-                                            ("--api-url", "--user", "--interval")):
+            if not arg.startswith("-") and (
+                i == 0 or raw[i - 1] not in ("--api-url", "--user", "--interval")
+            ):
                 raw.insert(i, "run")
                 break
     args = p.parse_args(raw)

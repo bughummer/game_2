@@ -202,6 +202,13 @@ class ExperimentService:
         stop(record.training_execution_arn)
         return record.training_execution_arn
 
+    def stop_all(self, experiment_id: str) -> list[str]:
+        """Stop every execution of the experiment that may still have live SageMaker jobs:
+        EDA, training, and side jobs (profiling, validation, scoring, free-form…). Returns the
+        stopped execution ids; an empty list means nothing was running."""
+        self._repository.get(experiment_id)
+        return self._stop_all(experiment_id)
+
     def _stop_all(self, experiment_id: str) -> list[str]:
         running = getattr(self._orchestrator, "running_executions", None)
         stop = getattr(self._orchestrator, "stop", None)
