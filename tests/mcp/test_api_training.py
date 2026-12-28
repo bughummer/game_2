@@ -300,3 +300,68 @@ async def test_stop_training_ownership_failure_is_403(inline_container, monkeypa
     )
     assert status == 403
     assert body["code"] == "NOT_AUTHORIZED"
+
+
+# --- stop every running job of an experiment -------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_stop_stops_the_running_executions_and_audits(inline_container, monkeypatch):
+    app = build_app(inline_container)
+    experiment_id, _, _ = await _trained_experiment(app)
+    asked: list[str] = []
+
+    def stop_all(eid):
+        asked.append(eid)
+        return [f"{eid}.training.abc"]
+
+    monkeypatch.setattr(inline_container.experiments, "stop_all", stop_all)
+    status, body = await _call(
+        app,
+        "POST",
+        "/api/experiments/{experiment_id}/stop",
+        path_params={"experiment_id": experiment_id},
+    )
+
+    assert status == 200
+    assert body == {
+        "experiment_id": experiment_id,
+        "stopped_executions": [f"{experiment_id}.training.abc"],
+    }
+    assert asked == [experiment_id]
+
+
+@pytest.mark.anyio
+async def test_stop_with_nothing_running_returns_an_empty_list(inline_container):
+    app = build_app(inline_container)
+    experiment_id, _, _ = await _trained_experiment(app)
+
+    status, body = await _call(
+        app,
+        "POST",
+        "/api/experiments/{experiment_id}/stop",
+        path_params={"experiment_id": experiment_id},
+    )
+
+    assert status == 200
+    assert body["stopped_executions"] == []
+
+
+@pytest.mark.anyio
+async def test_stop_needs_ownership(inline_container, monkeypatch):
+    app = build_app(inline_container)
+    experiment_id, _, _ = await _trained_experiment(app)
+
+    def deny(_principal, _experiment_id):
+        raise AuthorizationError("This experiment belongs to another user.")
+
+    monkeypatch.setattr(inline_container.authorizer, "require_owner", deny)
+    status, body = await _call(
+        app,
+        "POST",
+        "/api/experiments/{experiment_id}/stop",
+        path_params={"experiment_id": experiment_id},
+    )
+
+    assert status == 403
+    assert body["code"] == "NOT_AUTHORIZED"

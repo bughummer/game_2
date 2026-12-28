@@ -49,7 +49,7 @@
     {
       "Sid": "InvokeBedrockReasoning",
       "Effect": "Allow",
-      "Action": ["bedrock:InvokeModel"],
+      "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
       "Resource": "${BEDROCK_MODEL_ARN}"
     }
   ]

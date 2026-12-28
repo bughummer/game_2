@@ -1,0 +1,11 @@
+{
+  "Rules": [
+    {
+      "ID": "ml-factory-expire-upload-inbox",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "ml-factory-smoke/ml-factory/uploads/" },
+      "Expiration": { "Days": 30 },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+    }
+  ]
+}

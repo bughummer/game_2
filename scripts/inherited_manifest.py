@@ -51,6 +51,9 @@ ADAPTED = {
         "(session, tool-result, in-flight, owner-index and audit paths under ml-factory/agent/); "
         "pipeline-triggers adds PIPELINE_NAMESPACE and PipelineLayout (saved-pipeline record and "
         "experiment-shaped snapshot under ml-factory/pipelines/); "
+        "pipeline-triggers slice 1 adds the TRIGGER_* constants, trigger_incoming_filter, "
+        "trigger_matches_incoming, trigger_prefix_problems and TriggerLayout "
+        "(triggers/<id>/ paths); "
         "inherited paths unchanged"
     ),
     "ml_engine/contracts/config.py": (
@@ -157,7 +160,7 @@ NEW = {
     "ml_engine/contracts/leakage_investigation.py": "human-controlled leakage warnings (req 12)",
     "ml_engine/contracts/pipeline.py": (
         "saved pipeline version: a trained model frozen under a name and version "
-        "(pipeline-triggers)"
+        "(pipeline-triggers; slice 1 adds TriggerState, TriggerCaps, TriggerRecord)"
     ),
     "ml_engine/contracts/thresholds.py": "decision-threshold analysis contract",
     "ml_engine/contracts/holdout.py": "evaluation of trained models on a separate dataset",

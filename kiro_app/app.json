@@ -1,0 +1,23 @@
+{
+  "name": "ml-factory",
+  "version": "0.1.0",
+  "displayName": "ML Factory",
+  "description": "Gives Kiro Crew an ML Assistant agent and an ML playbook skill, wired to the ML Factory MCP server (EDA, leakage review, training, comparison, scoring).",
+  "author": "aaghazade",
+  "iconPath": "assets/icon.png",
+  "agents": [
+    "agents/ml-assistant.json"
+  ],
+  "skills": [
+    "skills/ml-playbook"
+  ],
+  "mcpServers": {
+    "ml-factory": {
+      "url": "http://localhost:7503/sse"
+    }
+  },
+  "tags": [
+    "ml",
+    "sagemaker"
+  ]
+}

@@ -97,8 +97,9 @@ been tried in a browser or with a real terminal session either.
 2. **Try it by hand**: start the server with `ML_FACTORY_AGENT_ENABLED=true`, run
    `mlf "your goal"`, then open the web UI and use the Assistant panel.
 3. **Review the system prompt** (`backend/agent/prompts.py`) after seeing a real session.
-4. **Deployment**: there is no Dockerfile or compose file; the project deploys as the systemd
-   service in `infra/server/`. Add container files only if needed. Add the agent model ARN to
+4. **Deployment**: the project deploys with the `Dockerfile` and `docker-compose.yml` (see
+   `infra/server/README.md`, "Docker with an SSO login") or as the systemd service in
+   `infra/server/`. Add the agent model ARN to
    `infra/iam/control_plane_policy.json` if the agent model differs from the reasoning model, and
    a CORS rule on the artifact bucket allowing PUT from the console origin (browser uploads).
 5. **Commit**: the repo has no commits and no remote yet.
@@ -109,6 +110,13 @@ Known gaps to keep in mind:
 - `RowCounter` reads the private `DatasetService._s3`.
 - Not checked: whether the engine's own hyperparameter search is reachable through the tools.
 - Sessions assume one backend process; several replicas would weaken the session lease.
+- Live team (2026-12-27, built, not yet tried in a browser or against real multi-agent Bedrock
+  runs): steering, streaming (SSE), a lead with workers and an independent reviewer, page lanes.
+  Off by default (`ML_FACTORY_AGENT_TEAM_ENABLED`). See `docs/slice12_report.md`,
+  `docs/slice34_report.md`, `docs/slice56_report.md` and the "Live team" section of
+  `infra/server/README.md`. Open: the server role needs one model ARN per extra model family;
+  a member left running by a crash is not recovered alone (resume it with `agent_id`);
+  `Session.team` cannot be read by older code (rollback risk).
 ## Running things
 
 ```powershell
