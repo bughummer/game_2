@@ -5,9 +5,11 @@ input for a PDF renderer (WeasyPrint, when installed). Every value shown comes f
 document, which copied it from a deterministic artifact — the renderer invents nothing.
 """
 
+from collections.abc import Sequence
 from html import escape
 
 from ml_engine.contracts.report import Report, ReportSection
+from ml_engine.reporting.plots import ReportFigure
 
 _STYLE = "".join(
     [
@@ -30,7 +32,7 @@ _STYLE = "".join(
 )
 
 
-def render_html(report: Report) -> str:
+def render_html(report: Report, figures: Sequence[ReportFigure] = ()) -> str:
     parts = [
         "<!doctype html><html><head><meta charset='utf-8'>",
         f"<title>{escape(report.title)}</title><style>{_STYLE}</style></head><body>",
@@ -41,8 +43,12 @@ def render_html(report: Report) -> str:
     if report.narrative:
         source = f" (source: {escape(report.narrative_source)})" if report.narrative_source else ""
         parts.append(f"<div class='narrative'>{escape(report.narrative)}{source}</div>")
+    pending = list(figures)
     for section in report.sections:
         parts.append(_render_section(section))
+        parts.extend(_render_figure(f) for f in pending if f.section_title == section.title)
+        pending = [f for f in pending if f.section_title != section.title]
+    parts.extend(_render_figure(f) for f in pending)  # figures whose section is missing
     if report.source_artifacts:
         parts.append(
             "<div class='sources'>Assembled from: "
@@ -62,6 +68,16 @@ def _render_section(section: ReportSection) -> str:
     for note in section.notes:
         out.append(f"<div class='note'>{escape(note)}</div>")
     return "".join(out)
+
+
+def _render_figure(figure: ReportFigure) -> str:
+    # The svg is built by ml_engine.reporting.plots from an element allowlist; the text is escaped.
+    image = figure.svg
+    caption = escape(f"{figure.title}. {figure.caption}")
+    return (
+        "<figure style='margin:.4rem 0 .8rem;font-size:.8rem;color:#666'>"
+        f"{image}<figcaption>{caption}</figcaption></figure>"
+    )
 
 
 def _render_table(rows: list[dict[str, str]]) -> str:

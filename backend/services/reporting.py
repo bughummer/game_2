@@ -27,7 +27,14 @@ from ml_engine.io import (
     read_model_if_exists,
     write_model,
 )
-from ml_engine.reporting.documents import build_comparison_report, build_eda_report
+from ml_engine.reporting.documents import (
+    attach_figure_titles,
+    build_comparison_figures,
+    build_comparison_report,
+    build_eda_figures,
+    build_eda_report,
+)
+from ml_engine.reporting.plots import ReportFigure
 from ml_engine.reporting.render import render_html
 
 LOGGER = logging.getLogger("ml_factory.services.reporting")
@@ -65,7 +72,8 @@ class ReportingService:
         report = build_eda_report(
             eda=eda, leakage=leakage, narrative=narrative, narrative_source=narrative_source
         )
-        return self._store_report(layout, report)
+        figures = build_eda_figures(eda=eda)
+        return self._store_report(layout, attach_figure_titles(report, figures), figures)
 
     def build_comparison_report(
         self,
@@ -83,19 +91,22 @@ class ReportingService:
         report = build_comparison_report(
             summary=summary, narrative=narrative, narrative_source=narrative_source
         )
-        return self._store_report(layout, report)
+        figures = build_comparison_figures(summary=summary)
+        return self._store_report(layout, attach_figure_titles(report, figures), figures)
 
     def get_report(self, experiment_id: str, kind: ReportKind) -> Report | None:
         layout = self._layout(experiment_id)
         return read_model_if_exists(self._store, layout.report_document(kind.value, "json"), Report)
 
     # --- internals ----------------------------------------------------------------------------
-    def _store_report(self, layout: ExperimentLayout, report: Report) -> ReportArtifacts:
+    def _store_report(
+        self, layout: ExperimentLayout, report: Report, figures: list[ReportFigure]
+    ) -> ReportArtifacts:
         kind = report.kind
         json_uri = layout.report_document(kind.value, "json")
         html_uri = layout.report_document(kind.value, "html")
         write_model(self._store, json_uri, report)
-        html = render_html(report)
+        html = render_html(report, figures)
         self._store.write_bytes(html_uri, html.encode("utf-8"))
 
         pdf_uri: str | None = None

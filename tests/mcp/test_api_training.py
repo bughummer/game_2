@@ -302,6 +302,27 @@ async def test_stop_training_ownership_failure_is_403(inline_container, monkeypa
     assert body["code"] == "NOT_AUTHORIZED"
 
 
+@pytest.mark.anyio
+async def test_report_read_ownership_failure_is_403(inline_container, monkeypatch):
+    app = build_app(inline_container)
+    experiment_id, _, _ = await _trained_experiment(app)
+    path = "/api/experiments/{experiment_id}/reports"
+    pp = {"experiment_id": experiment_id}
+    await _call(app, "POST", path, body={"kind": "model_comparison"}, path_params=pp)
+
+    status, _ = await _call(app, "GET", path, query=b"kind=model_comparison", path_params=pp)
+    assert status == 200  # the owner still reads
+
+    def deny(_principal, _experiment_id):
+        raise AuthorizationError("This experiment belongs to another user.")
+
+    monkeypatch.setattr(inline_container.authorizer, "require_owner", deny)
+    status, body = await _call(app, "GET", path, query=b"kind=model_comparison", path_params=pp)
+    assert status == 403
+    assert body["code"] == "NOT_AUTHORIZED"
+    assert "<svg" not in json.dumps(body)
+
+
 # --- stop every running job of an experiment -------------------------------------------------
 
 

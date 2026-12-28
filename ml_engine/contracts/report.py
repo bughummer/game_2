@@ -28,6 +28,9 @@ class ReportSection(StrictModel):
     summary: str | None = None
     rows: list[dict[str, str]] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
+    #: Titles of the figures the HTML shows in this section. The images themselves are never
+    #: stored here (additive; a report JSON without this field still loads).
+    figure_titles: list[str] = Field(default_factory=list)
 
 
 class Report(StrictModel):

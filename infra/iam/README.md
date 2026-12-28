@@ -17,7 +17,9 @@ that creates these roles is separate from all of them.
 `${ARTIFACT_BUCKET}`, `${REGION}`, `${ACCOUNT_ID}`, `${SAGEMAKER_JOB_ROLE_ARN}`,
 `${CONTROL_PLANE_ROLE_ARN}`, `${SERVER_BASE_IDENTITY_ARN}`, `${ECR_REPOSITORY_ARN}`
 (e.g. `arn:aws:ecr:us-east-1:123456789012:repository/ml-factory-stage`), `${BEDROCK_MODEL_ARN}`
-(only if Bedrock is enabled), `${KMS_KEY_ARN}` (only if SSE-KMS is used).
+(only if Bedrock is enabled), `${KMS_KEY_ARN}` (only if SSE-KMS is used), `${DATASET_BUCKET}`
+(only if datasets are read from a bucket other than the artifact bucket; otherwise delete the
+`DatasetBucketObjects` and `DatasetBucketList` statements from `sagemaker_job_policy.json`).
 
 ## Notes
 
@@ -33,6 +35,11 @@ that creates these roles is separate from all of them.
   with a prefix condition if you point at a folder of Parquet parts) to **both** the control-plane
   role (it checks the file exists) and the SageMaker job role (the job reads it). Files uploaded
   through the platform's upload flow land in the artifact bucket and need nothing extra.
+  `sagemaker_job_policy.json` carries the job-role half as `DatasetBucketObjects` and
+  `DatasetBucketList` (read only, one bucket, `${DATASET_BUCKET}`). In account 857753985214 that
+  bucket is `azc-ml-prj-datasets`, and the two statements are attached to `mlf-sagemaker-job` as
+  the separate inline policy `mlf-dataset-read` (2026-12-28; see `docs/dataset_bucket_access.md`
+  for the checks and the undo). A bucket with SSE-KMS also needs `kms:Decrypt` on its key.
 - If the internal server reaches AWS through a proxy, set `ML_FACTORY_HTTPS_PROXY`. The server
   needs outbound HTTPS to STS, S3, SageMaker, CloudWatch Logs and (if enabled) Bedrock.
 - `cfn-lint`/IAM policy simulator validation is a deployment-time step.

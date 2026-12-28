@@ -175,6 +175,7 @@ NEW = {
     "ml_engine/leakage/investigation.py": "pre/post-training leakage phase builders (req 12)",
     "ml_engine/reporting/documents.py": "report document builders (req 14)",
     "ml_engine/reporting/render.py": "HTML renderer for reports (req 14)",
+    "ml_engine/reporting/plots.py": "SVG bar, error-bar, dot charts for reports",
     "jobs/ablation/__init__.py": "package marker",
     "jobs/ablation/main.py": "retrain one model without each candidate feature (req 12, 13.5)",
     "jobs/scoring/__init__.py": "package marker",

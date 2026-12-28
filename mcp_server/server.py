@@ -822,7 +822,10 @@ def build_mcp_server(container: AppContainer, *, name: str = "ml-factory") -> Fa
         description="Get a generated report document (eda|model_comparison) as JSON. Read-only.",
     )
     @_safe
-    def get_report(experiment_id: str, kind: str = "model_comparison") -> dict[str, Any] | None:
+    def get_report(
+        experiment_id: str, kind: str = "model_comparison", user: str | None = None
+    ) -> dict[str, Any] | None:
+        authorizer.require_owner(principal(user), experiment_id)
         report = reporting.get_report(experiment_id, ReportKind(kind))
         return report.model_dump(mode="json") if report else None
 

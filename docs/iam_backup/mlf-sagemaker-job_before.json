@@ -1,0 +1,86 @@
+{
+  "role_name": "mlf-sagemaker-job",
+  "role_arn": "arn:aws:iam::857753985214:role/mlf-sagemaker-job",
+  "taken_at_utc": "2026-12-28T12:57:43.695874+00:00",
+  "permissions_boundary": null,
+  "assume_role_policy_document": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "SageMakerRunsTheStageJobs",
+        "Effect": "Allow",
+        "Principal": {
+          "Service": "sagemaker.amazonaws.com"
+        },
+        "Action": "sts:AssumeRole"
+      }
+    ]
+  },
+  "inline_policies": {
+    "mlf": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "ArtifactBucketObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:GetObject",
+            "s3:PutObject"
+          ],
+          "Resource": "arn:aws:s3:::mlf-857753985214-artifacts/*"
+        },
+        {
+          "Sid": "ArtifactBucketList",
+          "Effect": "Allow",
+          "Action": [
+            "s3:ListBucket"
+          ],
+          "Resource": "arn:aws:s3:::mlf-857753985214-artifacts"
+        },
+        {
+          "Sid": "OwnLogs",
+          "Effect": "Allow",
+          "Action": [
+            "logs:CreateLogStream",
+            "logs:PutLogEvents",
+            "logs:CreateLogGroup",
+            "logs:DescribeLogStreams"
+          ],
+          "Resource": "arn:aws:logs:us-east-1:857753985214:log-group:/aws/sagemaker/*"
+        },
+        {
+          "Sid": "PullTheStageImage",
+          "Effect": "Allow",
+          "Action": [
+            "ecr:BatchCheckLayerAvailability",
+            "ecr:BatchGetImage",
+            "ecr:GetDownloadUrlForLayer"
+          ],
+          "Resource": "arn:aws:ecr:us-east-1:857753985214:repository/ml-factory-stage"
+        },
+        {
+          "Sid": "EcrLoginTokenHasNoResourceLevelScope",
+          "Effect": "Allow",
+          "Action": [
+            "ecr:GetAuthorizationToken"
+          ],
+          "Resource": "*"
+        },
+        {
+          "Sid": "SageMakerJobMetrics",
+          "Effect": "Allow",
+          "Action": [
+            "cloudwatch:PutMetricData"
+          ],
+          "Resource": "*",
+          "Condition": {
+            "StringLike": {
+              "cloudwatch:namespace": "/aws/sagemaker/*"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "attached_managed_policies": []
+}

@@ -55,6 +55,7 @@ def _generate_report(container: AppContainer) -> Callable:
 def _get_report(container: AppContainer) -> Callable:
     async def handler(request: Request) -> JSONResponse:
         experiment_id = request.path_params["experiment_id"]
+        require_owner(container, principal(container, request), experiment_id)
         kind = request.query_params.get("kind", "model_comparison")
         report = container.reporting.get_report(experiment_id, ReportKind(kind))
         return json_ok(report.model_dump(mode="json") if report else None)

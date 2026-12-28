@@ -9,11 +9,20 @@ is deliberately absent — that is the MLOps team's domain (owner decision), not
 
 from datetime import UTC, datetime
 
+from ml_engine.contracts.common import ModelRunStatus
 from ml_engine.contracts.comparison import ComparisonReport, ExperimentSummary
 from ml_engine.contracts.eda import EdaReport
 from ml_engine.contracts.leakage import LeakageReport
 from ml_engine.contracts.report import Report, ReportKind, ReportSection
 from ml_engine.io.layout import COMPARISON_FILE, EDA_FILE, LEAKAGE_FILE, SUMMARY_FILE
+from ml_engine.reporting.plots import (
+    ReportFigure,
+    bar_chart,
+    cap_figures,
+    dot_chart,
+    error_bar_chart,
+    make_figure,
+)
 
 
 def _fmt(value: object) -> str:
@@ -331,3 +340,119 @@ def build_comparison_report(
         narrative=narrative,
         narrative_source=narrative_source,
     )
+
+
+# --- figures (slice 1): drawn from the same artifacts, passed beside the Report ------------------
+def attach_figure_titles(report: Report, figures: list[ReportFigure]) -> Report:
+    """Return the report with each section's ``figure_titles`` set. Images stay out of it."""
+    sections = [
+        section.model_copy(
+            update={"figure_titles": [f.title for f in figures if f.section_title == section.title]}
+        )
+        for section in report.sections
+    ]
+    return report.model_copy(update={"sections": sections})
+
+
+def build_eda_figures(*, eda: EdaReport) -> list[ReportFigure]:
+    figures: list[ReportFigure] = []
+
+    def add(section: str, title: str, kind: str, chart) -> None:
+        figures.append(make_figure(section, title, kind, chart, EDA_FILE))
+
+    missing = sorted(
+        ((c.name, c.missing_percentage) for c in eda.columns if c.missing_percentage > 0),
+        key=lambda item: -item[1],
+    )
+    if missing:
+        title = "Missing values per column (%)"
+        add("Columns", title, "bar", bar_chart(title, missing, max_bars=30))
+
+    target = eda.target
+    if target.class_distribution:
+        title = "Target classes (rows)"
+        counts = [(e.label, e.count) for e in target.class_distribution]
+        add("Target", title, "bar", bar_chart(title, counts))
+    elif target.numeric is not None:
+        title = "Target quantiles (q01 to q99)"
+        add("Target", title, "dot", dot_chart(title, [(target.column, _quantiles(target.numeric))]))
+
+    if eda.target_associations:
+        title = "Strongest target associations"
+        top = [(a.feature, a.score) for a in eda.target_associations[:20]]
+        add("Strongest target associations", title, "bar", bar_chart(title, top))
+
+    spread = sorted(
+        (c for c in eda.columns if c.numeric is not None and c.numeric.std is not None),
+        key=lambda c: -(c.numeric.std**2),
+    )[:20]
+    if spread:
+        title = "Numeric spread (q01 to q99)"
+        rows = [(c.name, _quantiles(c.numeric)) for c in spread]
+        add("Columns", title, "dot", dot_chart(title, rows, per_row_scale=True))
+    return cap_figures(figures)
+
+
+def _quantiles(stats) -> list[float | None]:
+    return [stats.q01, stats.q05, stats.q25, stats.median, stats.q75, stats.q95, stats.q99]
+
+
+def build_comparison_figures(*, summary: ExperimentSummary) -> list[ReportFigure]:
+    figures: list[ReportFigure] = []
+    comparison = summary.comparison
+    if comparison is not None:
+        primary = comparison.primary_metric
+        done = [e for e in comparison.models if e.status is ModelRunStatus.COMPLETED]
+        cv_items = [
+            (e.display_name, e.cv.metrics[primary].mean, e.cv.metrics[primary].std)
+            for e in done
+            if e.cv is not None and primary in e.cv.metrics
+        ]
+        if cv_items:
+            title = "Primary score per model (CV mean, std bar)"
+            chart = error_bar_chart(title, cv_items)
+            figures.append(
+                make_figure("Model comparison", title, "error_bar", chart, COMPARISON_FILE)
+            )
+        else:
+            plain = [(e.display_name, e.primary_score) for e in done if e.primary_score is not None]
+            if plain:
+                title = "Primary score per model"
+                figures.append(
+                    make_figure(
+                        "Model comparison", title, "bar", bar_chart(title, plain), COMPARISON_FILE
+                    )
+                )
+        folds = [
+            (
+                f"{e.display_name} (unstable)" if e.cv.instability_flag else e.display_name,
+                e.cv.primary_fold_values,
+            )
+            for e in done
+            if e.cv is not None and e.cv.primary_fold_values
+        ]
+        if folds:
+            title = "Primary score per fold"
+            figures.append(
+                make_figure(
+                    "Cross-validation — per-model fold metrics",
+                    title,
+                    "dot",
+                    dot_chart(title, folds),
+                    COMPARISON_FILE,
+                )
+            )
+    importance = summary.best_model_importance
+    if importance is not None and importance.entries:
+        title = "Feature importance, best model"
+        items = [(e.feature, e.importance) for e in importance.entries[:25]]
+        figures.append(
+            make_figure(
+                "Best model — feature importance",
+                title,
+                "bar",
+                bar_chart(title, items),
+                SUMMARY_FILE,
+            )
+        )
+    return cap_figures(figures)

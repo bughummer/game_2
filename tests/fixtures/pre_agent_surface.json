@@ -79,7 +79,7 @@
     "get_leakage_findings": ["experiment_id"],
     "get_leakage_investigation": ["experiment_id", "phase?"],
     "get_permutation_importance": ["experiment_id", "model_name?"],
-    "get_report": ["experiment_id", "kind?"],
+    "get_report": ["experiment_id", "kind?", "user?"],
     "get_threshold_analysis": ["experiment_id", "model_name?"],
     "get_training_status": ["experiment_id"],
     "interpret_results": ["experiment_id", "question?", "user?"],

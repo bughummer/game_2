@@ -293,3 +293,125 @@ def test_single_split_report_has_no_cv_sections():
     assert "Test evaluation" not in titles
     model_section = next(s for s in report.sections if s.title == "Model comparison")
     assert "CV estimate" not in model_section.summary
+
+
+# --- figures (report plots, slice 1) -----------------------------------------------------------
+
+import xml.etree.ElementTree as ET  # noqa: E402
+
+from ml_engine.contracts.eda import ClassDistributionEntry, NumericStats  # noqa: E402
+from ml_engine.contracts.report import Report  # noqa: E402
+from ml_engine.reporting.documents import (  # noqa: E402
+    attach_figure_titles,
+    build_comparison_figures,
+    build_eda_figures,
+)
+
+
+def _numeric(**kw) -> NumericStats:
+    values = {"min": 0.0, "max": 10.0, "mean": 5.0, "median": 5.0, "std": 2.0}
+    values |= {"q01": 0.5, "q05": 1.0, "q25": 3.0, "q75": 7.0, "q95": 9.0, "q99": 9.5}
+    values |= {"zero_count": 0, "zero_percentage": 0.0, "negative_count": 0}
+    return NumericStats(**{**values, **kw})
+
+
+def _eda_rich() -> EdaReport:
+    eda = _eda()
+    eda.columns[0].missing_percentage = 12.5
+    eda.columns[0].numeric = _numeric()
+    eda.target.class_distribution = [
+        ClassDistributionEntry(label="yes", count=100, percentage=25.0),
+        ClassDistributionEntry(label="no", count=300, percentage=75.0),
+    ]
+    return eda
+
+
+def _by_title(figures):
+    return {f.title: f for f in figures}
+
+
+def test_eda_figures_carry_artifact_values():
+    figures = build_eda_figures(eda=_eda_rich())
+    titles = _by_title(figures)
+    assert {
+        "Missing values per column (%)",
+        "Target classes (rows)",
+        "Strongest target associations",
+        "Numeric spread (q01 to q99)",
+    } <= set(titles)
+    assert "12.5000" in titles["Missing values per column (%)"].svg
+    assert "0.9500" in titles["Strongest target associations"].svg
+    assert ">300<" in titles["Target classes (rows)"].svg  # counts print as integers
+    for figure in figures:
+        ET.fromstring(figure.svg)
+        assert figure.source_artifact.endswith("eda.json")
+
+
+def test_eda_figures_skip_empty_charts():
+    figures = build_eda_figures(eda=_eda())  # no missing values, no class counts, no numeric
+    titles = {f.title for f in figures}
+    assert "Missing values per column (%)" not in titles
+    assert "Numeric spread (q01 to q99)" not in titles
+
+
+def test_regression_target_gets_a_quantile_strip():
+    eda = _eda_rich()
+    eda.target.class_distribution = None
+    eda.target.numeric = _numeric(q99=9.5)
+    titles = {f.title for f in build_eda_figures(eda=eda)}
+    assert "Target quantiles (q01 to q99)" in titles
+
+
+def test_comparison_figures_use_cv_mean_and_std_and_fold_values():
+    figures = _by_title(build_comparison_figures(summary=_cv_summary()))
+    score = figures["Primary score per model (CV mean, std bar)"]
+    assert "0.8200" in score.svg and "0.0300" in score.svg
+    folds = figures["Primary score per fold"]
+    assert all(v in folds.svg for v in ("0.7900", "0.8200", "0.8500"))
+    assert "0.9500" not in figures["Feature importance, best model"].svg  # 1.0 importance
+    assert "1.0000" in figures["Feature importance, best model"].svg
+    assert score.section_title == "Model comparison"
+
+
+def test_single_split_comparison_uses_plain_score_bars():
+    figures = _by_title(build_comparison_figures(summary=_summary()))
+    assert "Primary score per model" in figures
+    assert "0.8200" in figures["Primary score per model"].svg
+    assert "Primary score per fold" not in figures
+
+
+def test_html_without_figures_is_unchanged_and_with_figures_has_svg():
+    report = build_eda_report(eda=_eda_rich())
+    assert render_html(report) == render_html(report, figures=())
+    figures = build_eda_figures(eda=_eda_rich())
+    html = render_html(attach_figure_titles(report, figures), figures=figures)
+    assert "<svg" in html and "<figcaption>" in html
+    # a figure sits right after the heading of its own section
+    assert html.index("Missing values per column") > html.index("<h2>Columns</h2>")
+
+
+def test_a_hostile_figure_label_is_escaped_in_html():
+    eda = _eda_rich()
+    eda.columns[0].name = "<script>alert(1)</script>"
+    figures = build_eda_figures(eda=eda)
+    html = render_html(build_eda_report(eda=eda), figures=figures)
+    assert "<script>" not in html
+
+
+def test_figures_never_enter_the_report_json():
+    report = build_eda_report(eda=_eda_rich())
+    figures = build_eda_figures(eda=_eda_rich())
+    dumped = attach_figure_titles(report, figures).model_dump_json()
+    assert "<svg" not in dumped
+    columns = next(
+        s for s in attach_figure_titles(report, figures).sections if s.title == "Columns"
+    )
+    assert columns.figure_titles
+
+
+def test_an_old_report_json_without_figure_titles_still_loads():
+    report = build_eda_report(eda=_eda())
+    data = report.model_dump(mode="json")
+    for section in data["sections"]:
+        section.pop("figure_titles", None)
+    assert Report.model_validate(data).sections[0].figure_titles == []

@@ -14,6 +14,18 @@
       "Resource": "arn:aws:s3:::${ARTIFACT_BUCKET}"
     },
     {
+      "Sid": "DatasetBucketObjects",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject"],
+      "Resource": "arn:aws:s3:::${DATASET_BUCKET}/*"
+    },
+    {
+      "Sid": "DatasetBucketList",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+      "Resource": "arn:aws:s3:::${DATASET_BUCKET}"
+    },
+    {
       "Sid": "OwnLogs",
       "Effect": "Allow",
       "Action": ["logs:CreateLogStream", "logs:PutLogEvents", "logs:CreateLogGroup", "logs:DescribeLogStreams"],

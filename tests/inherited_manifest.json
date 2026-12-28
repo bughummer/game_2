@@ -134,6 +134,7 @@
     "ml_engine/reasoning/numbers.py": "drop_unverified_numbers: remove LLM sentences citing numbers absent from the context (CV design C7, Req 11.5, D14)",
     "ml_engine/reporting/cv.py": "CV aggregation, ranking and instability/outlier warnings, pure (CV design C6)",
     "ml_engine/reporting/documents.py": "report document builders (req 14)",
+    "ml_engine/reporting/plots.py": "SVG bar, error-bar, dot charts for reports",
     "ml_engine/reporting/render.py": "HTML renderer for reports (req 14)",
     "ml_engine/sdk/__init__.py": "the Platform_SDK fa\u00e7ade: SDK_VERSION + splits/metrics/results re-exporting the engine's own pure code (free-form-experiments design C2)",
     "ml_engine/sdk/metrics.py": "SDK metrics: re-export evaluate + forecasting metrics with a seasonal-naive baseline (free-form-experiments design C2, Req 5.2/5.5)",

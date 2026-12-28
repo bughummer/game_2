@@ -1,5 +1,7 @@
 """Report generation through the MCP tools (requirement 14): JSON/HTML always, PDF when present."""
 
+import json
+
 import pandas as pd
 import pytest
 from fastmcp import Client
@@ -76,6 +78,7 @@ async def test_generate_and_fetch_reports_end_to_end(inline_mcp, inline_containe
             )
         ).data
         assert fetched["kind"] == "model_comparison"
+        assert "<svg" not in json.dumps(fetched)  # figures live only in the HTML
         titles = {s["title"] for s in fetched["sections"]}
         assert "Model comparison" in titles
 
@@ -114,3 +117,38 @@ async def test_report_tools_are_discoverable(mcp):
         else None
     ) is not True
     _ = ReportKind  # the kind enum is the tool's contract
+
+
+@pytest.mark.anyio
+async def test_get_report_checks_the_owner(mcp, container, dataset_uri, monkeypatch):
+    from fastmcp.exceptions import ToolError
+
+    from backend.errors import AuthorizationError
+
+    created = container.experiments.create(
+        name="x", dataset_uri=dataset_uri, target_column="churned", user="dev@local"
+    )
+    seen: list[str] = []
+
+    def deny(_principal, experiment_id):
+        seen.append(experiment_id)
+        raise AuthorizationError("This experiment belongs to another user.")
+
+    monkeypatch.setattr(container.authorizer, "require_owner", deny)
+    async with Client(mcp) as client:
+        with pytest.raises(ToolError) as error:
+            await client.call_tool("get_report", {"experiment_id": created.experiment_id})
+    assert seen == [created.experiment_id]
+    assert "NOT_AUTHORIZED" in str(error.value)
+
+
+@pytest.mark.anyio
+async def test_get_report_still_works_for_the_owner(mcp, container, dataset_uri):
+    created = container.experiments.create(
+        name="x", dataset_uri=dataset_uri, target_column="churned", user="dev@local"
+    )
+    async with Client(mcp) as client:
+        result = await client.call_tool(
+            "get_report", {"experiment_id": created.experiment_id, "kind": "eda"}
+        )
+    assert result.data is None  # no report built yet, and no authorization error
